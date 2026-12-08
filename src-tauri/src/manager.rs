@@ -528,40 +528,48 @@ impl SessionManager {
             return Err("No saved accounts in vault".into());
         }
 
-        let score_of = |acc: &AccountRecord| -> (f64, f64, f64) {
-            acc.quota
-                .as_ref()
-                .map(|q| q.rank_score())
-                .unwrap_or((-1.0, -1.0, -1.0))
-        };
-        let cmp_score = |a: (f64, f64, f64), b: (f64, f64, f64)| -> std::cmp::Ordering {
-            a.0.partial_cmp(&b.0)
-                .unwrap_or(std::cmp::Ordering::Equal)
+        let cmp_score = |a: (i8, f64, f64, f64, u8), b: (i8, f64, f64, f64, u8)| -> std::cmp::Ordering {
+            a.0.cmp(&b.0)
                 .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
                 .then_with(|| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
+                .then_with(|| a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal))
+                .then_with(|| a.4.cmp(&b.4))
         };
 
         let best = st
             .accounts
             .iter()
-            .max_by(|a, b| cmp_score(score_of(a), score_of(b)))
+            .max_by(|a, b| cmp_score(a.effective_rank_score(), b.effective_rank_score()))
             .ok_or_else(|| "No eligible account found".to_string())?;
-        let best_score = score_of(best);
-        if best_score.0 < 0.0 {
+        let best_score = best.effective_rank_score();
+        if best_score.0 < 0 {
             return Err("Refresh quotas first so Best Quota can rank your accounts".into());
         }
 
         if let Some(active_id) = st.active_account_id.as_deref() {
             if let Some(active_acc) = st.accounts.iter().find(|a| a.account_id == active_id) {
-                let active_score = score_of(active_acc);
+                let active_score = active_acc.effective_rank_score();
                 if active_acc.account_id == best.account_id
-                    || (active_score.0 >= best_score.0 - 0.05
-                        && active_score.1 >= best_score.1 - 0.05
-                        && active_score.2 >= best_score.2 - 0.05)
+                    || (active_score.0 == best_score.0
+                        && active_score.1 >= best_score.1 - 0.5
+                        && active_score.2 >= best_score.2 - 0.5
+                        && active_score.3 >= best_score.3 - 0.5
+                        && active_score.4 >= best_score.4)
                 {
+                    let pct = active_acc
+                        .quota
+                        .as_ref()
+                        .and_then(|q| q.min_remaining_percent())
+                        .unwrap_or(0.0);
+                    let tier_lbl = active_acc.plan_tier().short_label();
+                    let detail = if tier_lbl.is_empty() {
+                        format!("{pct:.0}%")
+                    } else {
+                        format!("{tier_lbl} at {pct:.0}%")
+                    };
                     return Err(format!(
-                        "Already using the highest-quota account ('{}' at {:.0}%)",
-                        active_acc.alias, active_score.0
+                        "Already using the highest-capacity account ('{}' — {detail})",
+                        active_acc.alias
                     ));
                 }
             }
@@ -755,7 +763,7 @@ mod tests {
         assert_eq!(sw_best.account.alias, "Alt Pro");
         // Calling again when Alt Pro is already active & highest returns an informative message instead of rewriting
         let dup_err = mgr.switch_to_best_quota().await.unwrap_err();
-        assert!(dup_err.contains("Already using the highest-quota account"));
+        assert!(dup_err.contains("Already using the highest-capacity account"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

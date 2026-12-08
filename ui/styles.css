@@ -495,6 +495,27 @@ html, body {
   text-overflow: ellipsis;
 }
 
+.roster-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.roster-tier {
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--ink-3);
+  background: var(--bg-control);
+  padding: 1px 5px;
+  border-radius: 4px;
+  line-height: 1.35;
+}
+.roster-tier.is-ultra {
+  color: var(--ink);
+  background: var(--bg-selected);
+}
+
 .roster-active-tag {
   font-size: 10px;
   font-weight: 600;

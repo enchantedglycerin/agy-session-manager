@@ -288,13 +288,115 @@ impl QuotaSnapshot {
             Some(vals.iter().sum::<f64>() / vals.len() as f64)
         }
     }
+}
 
-    /// Composite ranking score: (min_pct, gemini_weekly_pct, avg_pct) for deterministic Best Quota selection.
-    pub fn rank_score(&self) -> (f64, f64, f64) {
-        let min_p = self.min_remaining_percent().unwrap_or(-1.0);
-        let wk_p = self.gemini_weekly_percent().unwrap_or(min_p);
-        let avg_p = self.avg_remaining_percent().unwrap_or(min_p);
-        (min_p, wk_p, avg_p)
+/// Subscription plan hierarchy used for honest cross-account quota comparison.
+/// Relative capacities are normalized to Google AI Pro = 1.0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PlanTier {
+    Unknown,
+    Free,
+    Edu,
+    Plus,
+    ProTrial,
+    Pro,
+    Enterprise,
+    Ultra5x,
+    Ultra20x,
+}
+
+impl PlanTier {
+    pub fn classify(tier_id: &str, tier_name: &str, g1_tier: &str) -> Self {
+        let id = tier_id.trim().to_lowercase();
+        let name = tier_name.trim().to_lowercase();
+        let g1 = g1_tier.trim().to_lowercase();
+        let hay = format!("{id} {name} {g1}");
+        if hay.trim().is_empty() {
+            return Self::Unknown;
+        }
+        if hay.contains("ultra-lite")
+            || hay.contains("ultra_lite")
+            || hay.contains("ultra lite")
+            || hay.contains("ultra-light")
+            || hay.contains("ultra light")
+            || (hay.contains("ultra") && hay.contains("5x"))
+        {
+            return Self::Ultra5x;
+        }
+        if hay.contains("ultra") {
+            return Self::Ultra20x;
+        }
+        if hay.contains("enterprise") || hay.contains("googler") {
+            return Self::Enterprise;
+        }
+        if hay.contains("trial") && (hay.contains("pro") || hay.contains("business")) {
+            return Self::ProTrial;
+        }
+        if hay.contains("edu-pro")
+            || hay.contains("edu_pro")
+            || (hay.contains("edu") && hay.contains("pro"))
+            || hay.contains("g1-pro")
+            || hay.contains("pro-tier")
+            || hay.contains("gcp-ge-plus")
+            || hay.contains("workspace-business")
+            || hay.contains("ge-business")
+            || hay.contains("standard-tier")
+            || hay.contains("gdp-premium")
+            || name.contains(" pro")
+            || name == "pro"
+            || name.contains("business")
+        {
+            return Self::Pro;
+        }
+        if hay.contains("plus") {
+            return Self::Plus;
+        }
+        if hay.contains("edu") || hay.contains("student") {
+            return Self::Edu;
+        }
+        if hay.contains("free") || hay.contains("legacy") || hay.contains("unlicensed") {
+            return Self::Free;
+        }
+        Self::Unknown
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Ultra20x => "Ultra 20x",
+            Self::Ultra5x => "Ultra 5x",
+            Self::Enterprise => "Enterprise",
+            Self::Pro => "Pro",
+            Self::ProTrial => "Pro Trial",
+            Self::Plus => "Plus",
+            Self::Edu => "Edu",
+            Self::Free => "Free",
+            Self::Unknown => "",
+        }
+    }
+
+    pub fn capacity_weight(self) -> f64 {
+        match self {
+            Self::Ultra20x => 20.0,
+            Self::Ultra5x => 5.0,
+            Self::Enterprise => 1.5,
+            Self::Pro => 1.0,
+            Self::ProTrial => 0.5,
+            Self::Plus | Self::Edu | Self::Free | Self::Unknown => 0.25,
+        }
+    }
+
+    pub fn rank_order(self) -> u8 {
+        match self {
+            Self::Unknown => 0,
+            Self::Free => 1,
+            Self::Edu => 2,
+            Self::Plus => 3,
+            Self::ProTrial => 4,
+            Self::Pro => 5,
+            Self::Enterprise => 6,
+            Self::Ultra5x => 7,
+            Self::Ultra20x => 8,
+        }
     }
 }
 
@@ -325,6 +427,44 @@ pub struct AccountRecord {
 }
 
 impl AccountRecord {
+    pub fn plan_tier(&self) -> PlanTier {
+        let tid = self
+            .quota
+            .as_ref()
+            .map(|q| q.tier_id.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.stored_token.user_tier.as_str());
+        let tname = self
+            .quota
+            .as_ref()
+            .map(|q| q.tier_name.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.stored_token.tier_display_name.as_str());
+        let g1 = self
+            .quota
+            .as_ref()
+            .map(|q| q.g1_tier.as_str())
+            .unwrap_or_default();
+        PlanTier::classify(tid, tname, g1)
+    }
+
+    /// Plan-aware ranking tuple:
+    /// (usable: 1 if >0.5% else 0 else -1 if no snapshot, eff_min, eff_weekly, eff_avg, tier_rank).
+    pub fn effective_rank_score(&self) -> (i8, f64, f64, f64, u8) {
+        let tier = self.plan_tier();
+        let Some(q) = self.quota.as_ref() else {
+            return (-1, -1.0, -1.0, -1.0, tier.rank_order());
+        };
+        let Some(min_p) = q.min_remaining_percent() else {
+            return (-1, -1.0, -1.0, -1.0, tier.rank_order());
+        };
+        let wk_p = q.gemini_weekly_percent().unwrap_or(min_p);
+        let avg_p = q.avg_remaining_percent().unwrap_or(min_p);
+        let usable = if min_p > 0.5 { 1 } else { 0 };
+        let w = tier.capacity_weight();
+        (usable, w * min_p, w * wk_p, w * avg_p, tier.rank_order())
+    }
+
     pub fn matches_stored_token(&self, other: &StoredToken) -> bool {
         if !other.has_credentials() {
             return false;
@@ -452,5 +592,56 @@ mod tests {
         let st = StoredToken::from_json_str(&raw).unwrap();
         assert_eq!(st.id_token_email, "legacy@gmail.com");
         assert_eq!(st.token.unwrap().refresh_token, "1//leg");
+    }
+
+    #[test]
+    fn plan_tier_classification_and_cross_tier_ranking() {
+        assert_eq!(PlanTier::classify("free-tier", "Free", ""), PlanTier::Free);
+        assert_eq!(PlanTier::classify("gcp-ge-edu-tier", "Education", ""), PlanTier::Edu);
+        assert_eq!(PlanTier::classify("g1-plus-tier", "Google AI Plus", ""), PlanTier::Plus);
+        assert_eq!(PlanTier::classify("g1-pro-tier", "Google AI Pro (Trial)", ""), PlanTier::ProTrial);
+        assert_eq!(PlanTier::classify("g1-pro-tier", "Google AI Pro", ""), PlanTier::Pro);
+        assert_eq!(PlanTier::classify("gcp-ge-edu-pro-tier", "Edu Pro", ""), PlanTier::Pro);
+        assert_eq!(PlanTier::classify("g1-ultra-lite-tier", "Google AI Ultra 5x", ""), PlanTier::Ultra5x);
+        assert_eq!(PlanTier::classify("g1-ultra-tier", "Google AI Ultra", ""), PlanTier::Ultra20x);
+        assert_eq!(PlanTier::classify("ws-ai-ultra-business-tier", "", ""), PlanTier::Ultra20x);
+
+        let make_acc = |tier_id: &str, tier_name: &str, frac: f64| AccountRecord {
+            stored_token: StoredToken {
+                user_tier: tier_id.into(),
+                tier_display_name: tier_name.into(),
+                ..Default::default()
+            },
+            quota: Some(QuotaSnapshot {
+                tier_id: tier_id.into(),
+                tier_name: tier_name.into(),
+                buckets: vec![QuotaBucket {
+                    bucket_id: "gemini-5h".into(),
+                    group_name: "Gemini".into(),
+                    display_name: "5h Limit".into(),
+                    remaining_fraction: Some(frac),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let ultra20_half = make_acc("g1-ultra-tier", "Google AI Ultra", 0.50);
+        let ultra5_full = make_acc("g1-ultra-lite-tier", "Google AI Ultra 5x", 1.00);
+        let pro_full = make_acc("g1-pro-tier", "Google AI Pro", 1.00);
+        let pro_half = make_acc("g1-pro-tier", "Google AI Pro", 0.50);
+        let plus_full = make_acc("g1-plus-tier", "Google AI Plus", 1.00);
+        let free_full = make_acc("free-tier", "Free", 1.00);
+        let ultra20_empty = make_acc("g1-ultra-tier", "Google AI Ultra", 0.00);
+
+        // Ultra 20x at 50% (10x Pro) beats Ultra 5x at 100% (5x Pro) and Pro at 100%
+        assert!(ultra20_half.effective_rank_score() > ultra5_full.effective_rank_score());
+        assert!(ultra5_full.effective_rank_score() > pro_full.effective_rank_score());
+        // Pro at 50% beats Free/Plus at 100%
+        assert!(pro_half.effective_rank_score() > plus_full.effective_rank_score());
+        assert!(plus_full.effective_rank_score() > free_full.effective_rank_score());
+        // A non-depleted Free account beats a depleted (0%) Ultra account right now
+        assert!(free_full.effective_rank_score() > ultra20_empty.effective_rank_score());
     }
 }

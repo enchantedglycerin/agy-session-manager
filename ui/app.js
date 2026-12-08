@@ -183,7 +183,61 @@
     if (state.status) renderDetail();
   }
 
-  // --- Quota Classification & Ranking (aligned with Rust QuotaSnapshot::rank_score) ---
+  // --- Plan Tier & Quota Ranking (aligned with Rust PlanTier & AccountRecord::effective_rank_score) ---
+  function classifyPlanTier(acc) {
+    const id = String(acc?.quota?.tier_id || acc?.stored_token?.user_tier || "").trim().toLowerCase();
+    const name = String(acc?.quota?.tier_name || acc?.stored_token?.tier_display_name || "").trim().toLowerCase();
+    const g1 = String(acc?.quota?.g1_tier || "").trim().toLowerCase();
+    const hay = `${id} ${name} ${g1}`;
+    if (!hay.trim()) return { key: "unknown", label: "", weight: 0.25, rank: 0 };
+    if (
+      hay.includes("ultra-lite")
+      || hay.includes("ultra_lite")
+      || hay.includes("ultra lite")
+      || hay.includes("ultra-light")
+      || hay.includes("ultra light")
+      || (hay.includes("ultra") && hay.includes("5x"))
+    ) {
+      return { key: "ultra5x", label: "Ultra 5x", weight: 5.0, rank: 7 };
+    }
+    if (hay.includes("ultra")) {
+      return { key: "ultra20x", label: "Ultra 20x", weight: 20.0, rank: 8 };
+    }
+    if (hay.includes("enterprise") || hay.includes("googler")) {
+      return { key: "enterprise", label: "Enterprise", weight: 1.5, rank: 6 };
+    }
+    if (hay.includes("trial") && (hay.includes("pro") || hay.includes("business"))) {
+      return { key: "protrial", label: "Pro Trial", weight: 0.5, rank: 4 };
+    }
+    if (
+      hay.includes("edu-pro")
+      || hay.includes("edu_pro")
+      || (hay.includes("edu") && hay.includes("pro"))
+      || hay.includes("g1-pro")
+      || hay.includes("pro-tier")
+      || hay.includes("gcp-ge-plus")
+      || hay.includes("workspace-business")
+      || hay.includes("ge-business")
+      || hay.includes("standard-tier")
+      || hay.includes("gdp-premium")
+      || name.includes(" pro")
+      || name === "pro"
+      || name.includes("business")
+    ) {
+      return { key: "pro", label: "Pro", weight: 1.0, rank: 5 };
+    }
+    if (hay.includes("plus")) {
+      return { key: "plus", label: "Plus", weight: 0.25, rank: 3 };
+    }
+    if (hay.includes("edu") || hay.includes("student")) {
+      return { key: "edu", label: "Edu", weight: 0.25, rank: 2 };
+    }
+    if (hay.includes("free") || hay.includes("legacy") || hay.includes("unlicensed")) {
+      return { key: "free", label: "Free", weight: 0.25, rank: 1 };
+    }
+    return { key: "unknown", label: "", weight: 0.25, rank: 0 };
+  }
+
   function bucketFamily(b) {
     const hay = `${b.group_name || ""} ${b.display_name || ""} ${b.bucket_id || ""}`.toLowerCase();
     if (hay.includes("gemini")) return "gemini";
@@ -200,21 +254,35 @@
     return "other";
   }
 
-  function rankScoreOf(acc) {
+  function rawMinPctOf(acc) {
     const buckets = acc?.quota?.buckets;
-    if (!Array.isArray(buckets) || buckets.length === 0) return [-1, -1, -1];
+    if (!Array.isArray(buckets) || buckets.length === 0) return null;
     const active = buckets.filter((b) => !b.disabled && typeof b.remaining_fraction === "number");
-    if (active.length === 0) return [-1, -1, -1];
+    if (active.length === 0) return null;
+    return Math.min(...active.map((b) => Math.max(0, Math.min(100, b.remaining_fraction * 100))));
+  }
+
+  function rankScoreOf(acc) {
+    const tier = classifyPlanTier(acc);
+    const buckets = acc?.quota?.buckets;
+    if (!Array.isArray(buckets) || buckets.length === 0) return [-1, -1, -1, -1, tier.rank];
+    const active = buckets.filter((b) => !b.disabled && typeof b.remaining_fraction === "number");
+    if (active.length === 0) return [-1, -1, -1, -1, tier.rank];
     const pcts = active.map((b) => Math.max(0, Math.min(100, b.remaining_fraction * 100)));
     const minP = Math.min(...pcts);
     const avgP = pcts.reduce((a, c) => a + c, 0) / pcts.length;
     const wk = active.find((b) => bucketFamily(b) === "gemini" && bucketWindow(b) === "weekly");
     const wkP = wk ? Math.max(0, Math.min(100, wk.remaining_fraction * 100)) : minP;
-    return [minP, wkP, avgP];
+    const usable = minP > 0.5 ? 1 : 0;
+    const w = tier.weight;
+    return [usable, w * minP, w * wkP, w * avgP, tier.rank];
   }
 
   function compareScoresDesc(sa, sb) {
-    return (sb[0] - sa[0]) || (sb[1] - sa[1]) || (sb[2] - sa[2]);
+    for (let i = 0; i < 5; i++) {
+      if (sb[i] !== sa[i]) return sb[i] - sa[i];
+    }
+    return 0;
   }
 
   function levelForPct(pct) {
@@ -441,11 +509,15 @@
       return;
     }
 
+    const distinctTiers = new Set(st.accounts.map((a) => classifyPlanTier(a).key).filter((k) => k !== "unknown"));
+    const showTierTags = distinctTiers.size > 1;
+
     container.innerHTML = list.map((acc) => {
       const isActive = acc.account_id === st.active_account_id;
       const isSelected = state.selectedPanel === "account" && acc.account_id === state.selectedAccountId;
       const name = friendlyDisplayName(acc);
       const initial = (name[0] || "A").toUpperCase();
+      const tier = classifyPlanTier(acc);
       const buckets = acc.quota?.buckets || [];
 
       const g5h = buckets.find((b) => bucketFamily(b) === "gemini" && bucketWindow(b) === "5h")
@@ -469,17 +541,27 @@
           </div>`;
       };
 
+      const metersHtml = (!g5h && gwk)
+        ? metricHtml("Weekly", gwk)
+        : `${metricHtml("5h", g5h)}${metricHtml("Weekly", gwk)}`;
+
+      const tierBadge = showTierTags && tier.label
+        ? `<span class="roster-tier ${tier.rank >= 7 ? "is-ultra" : ""}">${esc(tier.label)}</span>`
+        : "";
+
       return `
         <button class="roster-item ${isSelected ? "is-selected" : ""}" data-select-id="${esc(acc.account_id)}" role="option" aria-selected="${isSelected}">
           <div class="avatar" style="${avatarStyleFor(acc.email || acc.alias)}">${esc(initial)}</div>
           <div class="roster-main">
             <div class="roster-top">
               <span class="roster-name">${esc(name)}</span>
-              ${isActive ? `<span class="roster-active-tag">● Active</span>` : ""}
+              <span class="roster-badges">
+                ${tierBadge}
+                ${isActive ? `<span class="roster-active-tag">● Active</span>` : ""}
+              </span>
             </div>
             <div class="roster-meters">
-              ${metricHtml("5h", g5h)}
-              ${metricHtml("Weekly", gwk)}
+              ${metersHtml}
             </div>
           </div>
         </button>`;
@@ -540,10 +622,12 @@
       }
     }
 
-    // Find if a different account currently has strictly better quota
+    // Find if a different account genuinely offers better effective capacity (plan-aware) or unblocked quota
     let bestOther = null;
-    let bestOtherScore = [-1, -1, -1];
+    let bestOtherScore = [-1, -1, -1, -1, -1];
     const thisScore = rankScoreOf(acc);
+    const thisTier = classifyPlanTier(acc);
+    const thisMinPct = rawMinPctOf(acc);
     for (const candidate of st.accounts) {
       if (candidate.account_id === acc.account_id) continue;
       const sc = rankScoreOf(candidate);
@@ -552,7 +636,42 @@
         bestOtherScore = sc;
       }
     }
-    const showBestHint = bestOther && (thisScore[0] < 0 || compareScoresDesc(thisScore, bestOtherScore) > 0.5);
+
+    let bestHintLead = "";
+    let bestHintStrong = "";
+    if (bestOther && bestOtherScore[0] >= 0) {
+      const otherTier = classifyPlanTier(bestOther);
+      const otherMinPct = rawMinPctOf(bestOther);
+      const otherPctStr = otherMinPct !== null ? `${Math.round(otherMinPct)}%` : "";
+      const sameTier = thisTier.key === otherTier.key;
+      if (thisScore[0] <= 0 && bestOtherScore[0] > 0) {
+        bestHintLead = "Available account:";
+        bestHintStrong = otherTier.label
+          ? `${friendlyDisplayName(bestOther)} · ${otherTier.label} · ${otherPctStr}`
+          : `${friendlyDisplayName(bestOther)} · ${otherPctStr}`;
+      } else if (
+        thisScore[0] > 0
+        && bestOtherScore[0] > 0
+        && sameTier
+        && thisMinPct !== null
+        && otherMinPct !== null
+        && otherMinPct > thisMinPct + 1
+      ) {
+        bestHintLead = "Higher quota:";
+        bestHintStrong = `${friendlyDisplayName(bestOther)} · ${otherPctStr}`;
+      } else if (
+        thisScore[0] > 0
+        && bestOtherScore[0] > 0
+        && !sameTier
+        && bestOtherScore[1] > thisScore[1] * 1.05
+      ) {
+        bestHintLead = "More capacity:";
+        bestHintStrong = otherTier.label
+          ? `${friendlyDisplayName(bestOther)} · ${otherTier.label} · ${otherPctStr}`
+          : `${friendlyDisplayName(bestOther)} · ${otherPctStr}`;
+      }
+    }
+    const showBestHint = Boolean(bestOther && bestHintLead);
 
     const metaParts = [];
     if (acc.email) {
@@ -690,8 +809,8 @@
         </div>
         ${showBestHint ? `
           <button class="best-hint" id="btnDetailJumpBest" ${state.busy ? "disabled" : ""}>
-            <span>Higher quota available:</span>
-            <strong>${esc(friendlyDisplayName(bestOther))} · ${Math.round(bestOtherScore[0])}%</strong>
+            <span>${esc(bestHintLead)}</span>
+            <strong>${esc(bestHintStrong)}</strong>
             <span>→</span>
           </button>` : ""}
       </div>

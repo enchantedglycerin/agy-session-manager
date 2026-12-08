@@ -1,6 +1,6 @@
 [package]
 name = "antigravity-session-manager"
-version = "1.0.0"
+version = "1.0.1"
 description = "Windows desktop multi-account session manager and quota viewer for Google Antigravity"
 edition = "2021"
 

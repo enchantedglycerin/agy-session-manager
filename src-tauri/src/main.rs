@@ -87,12 +87,16 @@ fn rebuild_tray_menu_from_status(app: &AppHandle, st: &ManagerStatus) {
         for acc in sorted {
             let is_active = st.active_account_id.as_deref() == Some(acc.account_id.as_str());
             let prefix = if is_active { "● " } else { "   " };
-            let q_str = acc
-                .quota
-                .as_ref()
-                .and_then(|q| q.min_remaining_percent())
-                .map(|p| format!(" ({:.0}%)", p))
-                .unwrap_or_default();
+            let tier_lbl = acc.plan_tier().short_label();
+            let q_str = match (
+                tier_lbl.is_empty(),
+                acc.quota.as_ref().and_then(|q| q.min_remaining_percent()),
+            ) {
+                (false, Some(p)) => format!(" ({tier_lbl} · {p:.0}%)"),
+                (true, Some(p)) => format!(" ({p:.0}%)"),
+                (false, None) => format!(" ({tier_lbl})"),
+                (true, None) => String::new(),
+            };
             let label = format!("{prefix}{}{q_str}", acc.alias);
             let id = format!("switch:{}", acc.account_id);
             if let Ok(item) = MenuItem::with_id(app, id, label, true, None::<&str>) {
