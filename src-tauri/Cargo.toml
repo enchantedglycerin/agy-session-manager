@@ -1,0 +1,32 @@
+[package]
+name = "antigravity-session-manager"
+version = "1.0.0"
+description = "Windows desktop multi-account session manager and quota viewer for Google Antigravity"
+edition = "2021"
+
+[[bin]]
+name = "AntigravitySessionManager"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "form", "native-tls"] }
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.9"
+hex = "0.4"
+chrono = { version = "0.4", features = ["serde"] }
+url = "2"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

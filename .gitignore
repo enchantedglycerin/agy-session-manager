@@ -1,0 +1,19 @@
+# Rust / Tauri build outputs
+/src-tauri/target/
+/src-tauri/gen/
+
+# Local OAuth configuration (never commit secrets)
+.env
+.env.local
+
+# Staged release binaries (publish via GitHub Releases)
+/release/
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+*.tmp
+.vscode/
+.idea/
