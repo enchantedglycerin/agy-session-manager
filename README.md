@@ -1,42 +1,86 @@
+<div align="center">
+
+<img src="src-tauri/icons/128x128.png" alt="Antigravity Session Manager" width="60" height="60" />
+
 # Antigravity Session Manager
 
-A lightweight native Windows desktop app (Rust + Tauri v2) for managing and switching between multiple Google Antigravity accounts with encrypted local storage, automatic pre-switch backups, system tray quick-switching, and live 5-hour / weekly quota visibility.
+**Switch between multiple Google Antigravity accounts on Windows without logging out.**  
+Track live 5-hour & weekly quotas, jump to your highest-quota account in one click, and keep every session encrypted locally.
 
-## Download (Ready to Use)
+<p>
+  <a href="https://github.com/enchantedglycerin/agy-session-manager/releases/latest">
+    <img src="https://img.shields.io/github/v/release/enchantedglycerin/agy-session-manager?label=Download&style=for-the-badge&color=1b1a17" alt="Download Latest Release" />
+  </a>
+  <img src="https://img.shields.io/badge/Windows%2010%2F11-x64-15803d?style=for-the-badge" alt="Windows 10/11 x64" />
+  <img src="https://img.shields.io/badge/Portable%20EXE-~4.4%20MB-5d5b54?style=for-the-badge" alt="Portable EXE" />
+</p>
 
-1. Download **`AntigravitySessionManager.exe`** from the [**Latest Release**](https://github.com/enchantedglycerin/agy-session-manager/releases/latest).
-2. Double-click to run — standalone Windows x64 executable (~4.4 MB), zero dependencies, zero environment variables or setup required.
-3. Click **Capture active** to import your current Antigravity account, or **+ Add** to sign in with additional Google accounts.
+[**Download AntigravitySessionManager.exe**](https://github.com/enchantedglycerin/agy-session-manager/releases/latest) · [All Releases](https://github.com/enchantedglycerin/agy-session-manager/releases)
 
-*(Requires Windows 10/11 x64 with Microsoft Edge WebView2 Runtime, pre-installed on Windows 11.)*
+</div>
 
-## Features
+<br />
 
-- **Native Windows desktop UI**: Frameless Light & Dark themes (Light by default) with a clean Master-Detail accounts workspace, top-level navigation tabs (`Accounts`, `Backups`, `Settings`, `Activity`), search, sorting (`Active`, `Quota`, `A–Z`), and full keyboard navigation.
-- **One-click account switching & Best Quota switcher**: Switches Antigravity's active Windows Credential Manager session, auto-refreshes expired tokens prior to switching, syncs rotated tokens back into the vault, and optionally clears plugin user scope when changing emails.
-- **Live quota overview**: Displays Gemini (`5h` & `Weekly`) and Claude & GPT (`5h` & `Weekly`) remaining percentages and reset countdowns.
-- **Encrypted local vault & automatic backups**: Stores saved accounts and up to 30 pre-switch / pre-sign-out snapshots encrypted with Windows DPAPI (`%LOCALAPPDATA%\agy-session-manager\vault.dpapi`).
-- **System tray quick-switcher**: Right-click the Windows system tray icon from anywhere to switch accounts, switch to the highest-quota account, capture the active session, or restart Antigravity Desktop.
-- **OAuth 2.0 + PKCE login**: Supports Personal, Business / GCP, and Workforce (WIF) login flows via a loopback callback listener, Incognito URL copy, and manual callback paste fallback.
+<p align="center">
+  <img src="docs/preview-light.png" alt="Antigravity Session Manager — Light Theme" width="100%" />
+</p>
 
-## Local Storage
+<details>
+<summary>Dark mode preview</summary>
+<br />
+<p align="center">
+  <img src="docs/preview-dark.png" alt="Antigravity Session Manager — Dark Theme" width="100%" />
+</p>
+</details>
 
-| Data | Location |
+---
+
+## Quick Start
+
+1. Download **`AntigravitySessionManager.exe`** from the [**Latest Release**](https://github.com/enchantedglycerin/agy-session-manager/releases/latest) and double-click to launch — no installer, no dependencies, no setup.
+2. Click **Capture active** (bottom-right) to import your currently signed-in Antigravity account, or **+ Add** to sign in with another Google account.
+3. Click any account — or right-click the **system tray icon** — to switch immediately, or hit **Best quota** to switch to the account with the most remaining capacity.
+
+> Requires Windows 10/11 (x64) with Microsoft Edge WebView2 Runtime (already pre-installed on Windows 11).
+
+## Highlights
+
+- **Live 5h & weekly quotas** — view remaining percentages and reset countdowns for Gemini and Claude & GPT side by side.
+- **One-click & Best Quota switching** — refreshes expired tokens automatically, keeps rotated tokens in sync, and isolates plugin credentials when changing emails.
+- **System tray quick-switcher** — switch accounts, capture the active session, or restart Antigravity from anywhere.
+- **Automatic encrypted backups** — saves a restorable snapshot before every switch or sign-out (last 30 kept).
+- **Incognito-friendly login** — sign in via Personal, Business / GCP, or Workforce (WIF) OAuth, or copy the login URL into any browser profile.
+- **Light & Dark themes** — warm paper Light theme by default with instant Dark mode toggle in the titlebar.
+
+## How Credentials Are Stored
+
+Everything stays local on your PC — there is no external server, telemetry, or plaintext token storage.
+
+- **Saved accounts & backups**: Encrypted at rest with **Windows DPAPI** (tied to your Windows user account) in `%LOCALAPPDATA%\agy-session-manager\vault.dpapi` and `backups\backup-*.dpapi`.
+- **Active Antigravity session**: Written directly to **Windows Credential Manager** (`gemini:antigravity`), with automatic fallback to `%USERPROFILE%\.gemini\jetski-standalone-oauth-token` if needed.
+- **Plugin scope isolation**: Optionally clears `%APPDATA%\antigravity\credential-user-scope` when switching to a different email so plugin sessions stay separate.
+
+---
+
+<details>
+<summary><strong>Keyboard Shortcuts</strong></summary>
+
+<br />
+
+| Shortcut | Action |
 | --- | --- |
-| Active Antigravity credential | Windows Credential Manager (`gemini:antigravity`) with automatic file fallback at `%USERPROFILE%\.gemini\jetski-standalone-oauth-token` |
-| Plugin user scope | `%APPDATA%\antigravity\credential-user-scope` (optionally cleared on email change) |
-| Encrypted multi-account vault | `%LOCALAPPDATA%\agy-session-manager\vault.dpapi` (override directory via `AGY_SESSION_MANAGER_DIR`) |
-| Encrypted session backups | `%LOCALAPPDATA%\agy-session-manager\backups\backup-*.dpapi` (last 30 kept) |
+| `Ctrl+K` or `/` | Focus account search |
+| `↑` / `↓` | Move selection across accounts |
+| `Ctrl+R` | Refresh quotas for all accounts |
+| `Alt+1` – `Alt+4` | Switch between Accounts, Backups, Settings, and Activity |
+| `Esc` | Close dialogs or clear search |
 
-## Keyboard Shortcuts
+</details>
 
-- `Ctrl+K` or `/` — Focus account search
-- `↑` / `↓` — Move selection across saved accounts
-- `Ctrl+R` — Refresh quotas for all saved accounts
-- `Alt+1`–`Alt+4` — Switch between `Accounts`, `Backups`, `Settings`, and `Activity`
-- `Esc` — Close dialogs or clear search filter
+<details>
+<summary><strong>Build from Source</strong></summary>
 
-## Building from Source
+<br />
 
 Requires the Rust toolchain (`x86_64-pc-windows-msvc`) and MSVC Build Tools:
 
@@ -46,6 +90,8 @@ cd agy-session-manager
 .\build_release.ps1
 ```
 
-This runs all unit tests, compiles the release executable, and stages `release\AntigravitySessionManager.exe` and `release\SHA256SUMS.txt`.
+This runs all unit tests, builds the release binary, and outputs `release\AntigravitySessionManager.exe` and `release\SHA256SUMS.txt`.
 
-> **Note for self-builds**: OAuth client credentials are not checked into source control. Copy `.env.example` to `.env` and populate the `AGY_OAUTH_*` variables before running `.\build_release.ps1` if you want OAuth sign-in and refresh-token renewal compiled into your custom build (the pre-built binary on [Releases](https://github.com/enchantedglycerin/agy-session-manager/releases/latest) already works out of the box).
+> **Self-build OAuth note**: OAuth client credentials are not stored in source control. If you want OAuth sign-in and refresh-token renewal in a custom build, copy `.env.example` to `.env` and fill in `AGY_OAUTH_*` before running `.\build_release.ps1`. The pre-built binary on [Releases](https://github.com/enchantedglycerin/agy-session-manager/releases/latest) works out of the box with zero configuration.
+
+</details>
