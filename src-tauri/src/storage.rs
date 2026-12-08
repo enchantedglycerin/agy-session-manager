@@ -223,15 +223,16 @@ impl AntigravityTokenStore {
 
         let has_wincred = wincred_tok.as_ref().map(|t| t.has_credentials()).unwrap_or(false);
         let has_file = file_tok.as_ref().map(|t| t.has_credentials()).unwrap_or(false);
+        let prefer_file = force_file || marker_exists;
 
-        if force_file && has_file {
+        if prefer_file && has_file {
             return ActiveStorageState {
                 stored_token: file_tok,
                 source: "file".into(),
                 has_wincred,
-                has_fallback_file: true,
+                has_fallback_file: file_exists,
                 keyring_marker_exists: marker_exists,
-                force_file_env: true,
+                force_file_env: force_file,
                 error: errs.join("; "),
             };
         }
@@ -253,7 +254,7 @@ impl AntigravityTokenStore {
                     stored_token: file_tok,
                     source: "file".into(),
                     has_wincred: false,
-                    has_fallback_file: true,
+                    has_fallback_file: file_exists,
                     keyring_marker_exists: marker_exists,
                     force_file_env: false,
                     error: errs.join("; "),
@@ -421,6 +422,29 @@ mod tests {
         assert_eq!(r3.backend_used, "file");
         assert!(mem.read(WINCRED_TARGET_NAME).unwrap().is_none());
         assert_eq!(store.read_active().source, "file");
+
+        // When keyring_marker exists alongside a stale WinCred entry and a newer fallback file,
+        // read_active must prefer the fallback file (matching write_active).
+        let stale_wincred = StoredToken {
+            token: Some(OAuthToken {
+                access_token: "stale_at".into(),
+                refresh_token: "stale_rt".into(),
+                ..Default::default()
+            }),
+            id_token_email: "stale@gmail.com".into(),
+            ..Default::default()
+        };
+        mem.write(
+            WINCRED_TARGET_NAME,
+            KEYRING_USER,
+            &stale_wincred.to_compact_json_bytes().unwrap(),
+        )
+        .unwrap();
+        fs::create_dir_all(store.keyring_marker.parent().unwrap()).unwrap();
+        fs::write(&store.keyring_marker, "1").unwrap();
+        let active_marked = store.read_active();
+        assert_eq!(active_marked.source, "file");
+        assert_eq!(active_marked.stored_token.unwrap().id_token_email, "big@gmail.com");
 
         let _ = fs::remove_dir_all(&tmp);
     }

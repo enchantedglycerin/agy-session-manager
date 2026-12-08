@@ -192,18 +192,18 @@ pub fn wincred_delete_generic(target_name: &str) -> Result<bool, String> {
 }
 
 pub fn dpapi_protect(plaintext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, String> {
+    let in_len = u32::try_from(plaintext.len())
+        .map_err(|_| "DPAPI plaintext exceeds u32::MAX bytes".to_string())?;
+    let ent_len = u32::try_from(entropy.len())
+        .map_err(|_| "DPAPI entropy exceeds u32::MAX bytes".to_string())?;
     let mut in_buf = plaintext.to_vec();
     let in_blob = DATA_BLOB {
-        cb_data: in_buf.len() as u32,
-        pb_data: if in_buf.is_empty() {
-            ptr::null_mut()
-        } else {
-            in_buf.as_mut_ptr()
-        },
+        cb_data: in_len,
+        pb_data: in_buf.as_mut_ptr(),
     };
     let mut ent_buf = entropy.to_vec();
     let ent_blob = DATA_BLOB {
-        cb_data: ent_buf.len() as u32,
+        cb_data: ent_len,
         pb_data: if ent_buf.is_empty() {
             ptr::null_mut()
         } else {
@@ -236,7 +236,11 @@ pub fn dpapi_protect(plaintext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, String
         return Err(format!("CryptProtectData failed with Win32 error {err}"));
     }
 
-    let ct = unsafe { std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec() };
+    let ct = if out_blob.cb_data == 0 || out_blob.pb_data.is_null() {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec() }
+    };
     unsafe {
         if !out_blob.pb_data.is_null() {
             LocalFree(out_blob.pb_data as *mut c_void);
@@ -246,18 +250,18 @@ pub fn dpapi_protect(plaintext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, String
 }
 
 pub fn dpapi_unprotect(ciphertext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, String> {
+    let in_len = u32::try_from(ciphertext.len())
+        .map_err(|_| "DPAPI ciphertext exceeds u32::MAX bytes".to_string())?;
+    let ent_len = u32::try_from(entropy.len())
+        .map_err(|_| "DPAPI entropy exceeds u32::MAX bytes".to_string())?;
     let mut in_buf = ciphertext.to_vec();
     let in_blob = DATA_BLOB {
-        cb_data: in_buf.len() as u32,
-        pb_data: if in_buf.is_empty() {
-            ptr::null_mut()
-        } else {
-            in_buf.as_mut_ptr()
-        },
+        cb_data: in_len,
+        pb_data: in_buf.as_mut_ptr(),
     };
     let mut ent_buf = entropy.to_vec();
     let ent_blob = DATA_BLOB {
-        cb_data: ent_buf.len() as u32,
+        cb_data: ent_len,
         pb_data: if ent_buf.is_empty() {
             ptr::null_mut()
         } else {
@@ -289,7 +293,11 @@ pub fn dpapi_unprotect(ciphertext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, Str
         return Err(format!("CryptUnprotectData failed with Win32 error {err}"));
     }
 
-    let pt = unsafe { std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec() };
+    let pt = if out_blob.cb_data == 0 || out_blob.pb_data.is_null() {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec() }
+    };
     unsafe {
         if !out_blob.pb_data.is_null() {
             LocalFree(out_blob.pb_data as *mut c_void);
@@ -352,5 +360,9 @@ mod tests {
         let last = ct.len() - 1;
         ct[last] ^= 0xFF;
         assert!(dpapi_unprotect(&ct, ent).is_err());
+
+        // Empty plaintext roundtrip must not trigger null-slice UB
+        let empty_ct = dpapi_protect(b"", ent).unwrap();
+        assert_eq!(dpapi_unprotect(&empty_ct, ent).unwrap(), b"");
     }
 }

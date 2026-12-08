@@ -138,7 +138,9 @@ pub fn parse_load_code_assist_response(resp: &Value, endpoint_used: &str) -> Cod
 fn normalize_summary_label(disp: &str, window: &str) -> String {
     let low = disp.trim().to_lowercase();
     if low == "five hour limit remaining"
+        || low == "five-hour limit remaining"
         || low == "5 hour limit remaining"
+        || low == "5-hour limit remaining"
         || low == "5h limit remaining"
     {
         return "5h Limit".to_string();
@@ -177,7 +179,14 @@ fn window_priority(b: &QuotaBucket) -> u8 {
     let w = b.window.to_lowercase();
     let d = b.display_name.to_lowercase();
     let id = b.bucket_id.to_lowercase();
-    if w.contains("5h") || d.contains("5h") || id.ends_with("-5h") {
+    if w.contains("5h")
+        || w.contains("5-hour")
+        || w.contains("5 hour")
+        || d.contains("5h")
+        || d.contains("5-hour")
+        || d.contains("5 hour")
+        || id.ends_with("-5h")
+    {
         0
     } else if w.contains("week") || d.contains("week") || id.ends_with("-weekly") {
         2
@@ -356,15 +365,31 @@ pub async fn fetch_account_quota(
         &resolved_project
     };
     let req = json!({ "project": proj_arg });
-    let (status, resp) =
-        cloudcode_post(http, &ca.endpoint_used, "retrieveUserQuotaSummary", access_token, &req)
-            .await;
+    let mut candidate_eps: Vec<&str> = Vec::new();
+    if !ca.endpoint_used.is_empty() {
+        candidate_eps.push(ca.endpoint_used.as_str());
+    }
+    for ep in cloudcode_endpoints_for_mode(mode) {
+        if !candidate_eps.contains(ep) {
+            candidate_eps.push(ep);
+        }
+    }
 
-    let (buckets, error) = if status == 200 {
-        (parse_quota_summary_response(&resp), String::new())
-    } else {
-        (Vec::new(), format!("retrieveUserQuotaSummary HTTP {status}"))
-    };
+    let mut buckets = Vec::new();
+    let mut error = String::new();
+    for ep in candidate_eps {
+        let (status, resp) =
+            cloudcode_post(http, ep, "retrieveUserQuotaSummary", access_token, &req).await;
+        if status == 200 {
+            buckets = parse_quota_summary_response(&resp);
+            error.clear();
+            break;
+        }
+        error = format!("retrieveUserQuotaSummary HTTP {status}");
+        if status != 0 && status < 500 {
+            break;
+        }
+    }
 
     QuotaSnapshot {
         checked_at,

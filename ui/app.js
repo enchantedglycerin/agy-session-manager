@@ -21,6 +21,20 @@
     ["rgba(71, 85, 105, 0.11)", "#334155"],
   ];
 
+  function readStoredTheme() {
+    try {
+      return localStorage.getItem("agy_ui_theme") === "dark" ? "dark" : "light";
+    } catch (_) {
+      return "light";
+    }
+  }
+
+  function writeStoredTheme(theme) {
+    try {
+      localStorage.setItem("agy_ui_theme", theme);
+    } catch (_) {}
+  }
+
   let state = {
     status: null,
     backups: [],
@@ -28,11 +42,15 @@
     selectedAccountId: null,
     selectedMode: "personal",
     activeOAuthUrl: "",
+    oauthStarting: false,
+    oauthSubmitting: false,
+    loadSeq: 0,
     busy: false,
     refreshingAccountId: null,
     logs: [],
-    theme: localStorage.getItem("agy_ui_theme") === "dark" ? "dark" : "light",
+    theme: readStoredTheme(),
   };
+  let activeDialogFinish = null;
 
   // --- Utilities ---
   function esc(str) {
@@ -73,7 +91,7 @@
   }
 
   function formatDuration(sec) {
-    if (sec <= 0) return "now";
+    if (!Number.isFinite(sec) || sec < 1) return "now";
     const s = Math.floor(sec);
     const d = Math.floor(s / 86400);
     const h = Math.floor((s % 86400) / 3600);
@@ -159,7 +177,7 @@
 
   function toggleTheme() {
     state.theme = state.theme === "dark" ? "light" : "dark";
-    localStorage.setItem("agy_ui_theme", state.theme);
+    writeStoredTheme(state.theme);
     applyTheme();
   }
 
@@ -174,65 +192,69 @@
       "btnCaptureCurrent",
       "btnSaveUnsaved",
       "btnSidebarRestart",
+      "btnRefreshBackups",
       "btnSignOut",
     ]) {
       const el = document.getElementById(id);
       if (el) el.disabled = busy;
     }
     document.getElementById("btnRefreshAll").classList.toggle("is-spinning", busy && !!opts.refreshAll);
-    if (state.status) renderDetail();
+    if (state.status) {
+      renderDetail();
+      renderBackups();
+    }
   }
 
   // --- Plan Tier & Quota Ranking (aligned with Rust PlanTier & AccountRecord::effective_rank_score) ---
+  function tokenizeTier(str) {
+    return String(str || "")
+      .trim()
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter(Boolean);
+  }
+
   function classifyPlanTier(acc) {
     const id = String(acc?.quota?.tier_id || acc?.stored_token?.user_tier || "").trim().toLowerCase();
     const name = String(acc?.quota?.tier_name || acc?.stored_token?.tier_display_name || "").trim().toLowerCase();
     const g1 = String(acc?.quota?.g1_tier || "").trim().toLowerCase();
     const hay = `${id} ${name} ${g1}`;
-    if (!hay.trim()) return { key: "unknown", label: "", weight: 0.25, rank: 0 };
-    if (
-      hay.includes("ultra-lite")
-      || hay.includes("ultra_lite")
-      || hay.includes("ultra lite")
-      || hay.includes("ultra-light")
-      || hay.includes("ultra light")
-      || (hay.includes("ultra") && hay.includes("5x"))
-    ) {
+    const tokens = new Set(tokenizeTier(hay));
+    if (tokens.size === 0) return { key: "unknown", label: "", weight: 0.25, rank: 0 };
+    const nameTokens = new Set(tokenizeTier(name));
+    const has = (w) => tokens.has(w);
+
+    if (has("ultra") && (has("lite") || has("light") || has("5x"))) {
       return { key: "ultra5x", label: "Ultra 5x", weight: 5.0, rank: 7 };
     }
-    if (hay.includes("ultra")) {
+    if (has("ultra")) {
       return { key: "ultra20x", label: "Ultra 20x", weight: 20.0, rank: 8 };
     }
-    if (hay.includes("enterprise") || hay.includes("googler")) {
+    if (has("enterprise") || has("googler")) {
       return { key: "enterprise", label: "Enterprise", weight: 1.5, rank: 6 };
     }
-    if (hay.includes("trial") && (hay.includes("pro") || hay.includes("business"))) {
+    if (has("trial") && (has("pro") || has("business"))) {
       return { key: "protrial", label: "Pro Trial", weight: 0.5, rank: 4 };
     }
     if (
-      hay.includes("edu-pro")
-      || hay.includes("edu_pro")
-      || (hay.includes("edu") && hay.includes("pro"))
-      || hay.includes("g1-pro")
-      || hay.includes("pro-tier")
+      (has("edu") && has("pro"))
+      || has("pro")
       || hay.includes("gcp-ge-plus")
       || hay.includes("workspace-business")
       || hay.includes("ge-business")
       || hay.includes("standard-tier")
       || hay.includes("gdp-premium")
-      || name.includes(" pro")
-      || name === "pro"
-      || name.includes("business")
+      || nameTokens.has("business")
     ) {
       return { key: "pro", label: "Pro", weight: 1.0, rank: 5 };
     }
-    if (hay.includes("plus")) {
+    if (has("plus")) {
       return { key: "plus", label: "Plus", weight: 0.25, rank: 3 };
     }
-    if (hay.includes("edu") || hay.includes("student")) {
+    if (has("edu") || has("education") || has("student")) {
       return { key: "edu", label: "Edu", weight: 0.25, rank: 2 };
     }
-    if (hay.includes("free") || hay.includes("legacy") || hay.includes("unlicensed")) {
+    if (has("free") || has("legacy") || has("unlicensed")) {
       return { key: "free", label: "Free", weight: 0.25, rank: 1 };
     }
     return { key: "unknown", label: "", weight: 0.25, rank: 0 };
@@ -250,14 +272,20 @@
   function bucketWindow(b) {
     const hay = `${b.window || ""} ${b.display_name || ""} ${b.bucket_id || ""}`.toLowerCase();
     if (hay.includes("week")) return "weekly";
-    if (hay.includes("5h") || hay.includes("5 hour") || hay.includes("five hour")) return "5h";
+    if (
+      hay.includes("5h")
+      || hay.includes("5 hour")
+      || hay.includes("5-hour")
+      || hay.includes("five hour")
+      || hay.includes("five-hour")
+    ) return "5h";
     return "other";
   }
 
   function rawMinPctOf(acc) {
     const buckets = acc?.quota?.buckets;
     if (!Array.isArray(buckets) || buckets.length === 0) return null;
-    const active = buckets.filter((b) => !b.disabled && typeof b.remaining_fraction === "number");
+    const active = buckets.filter((b) => !b.disabled && Number.isFinite(b.remaining_fraction));
     if (active.length === 0) return null;
     return Math.min(...active.map((b) => Math.max(0, Math.min(100, b.remaining_fraction * 100))));
   }
@@ -266,7 +294,7 @@
     const tier = classifyPlanTier(acc);
     const buckets = acc?.quota?.buckets;
     if (!Array.isArray(buckets) || buckets.length === 0) return [-1, -1, -1, -1, tier.rank];
-    const active = buckets.filter((b) => !b.disabled && typeof b.remaining_fraction === "number");
+    const active = buckets.filter((b) => !b.disabled && Number.isFinite(b.remaining_fraction));
     if (active.length === 0) return [-1, -1, -1, -1, tier.rank];
     const pcts = active.map((b) => Math.max(0, Math.min(100, b.remaining_fraction * 100)));
     const minP = Math.min(...pcts);
@@ -325,6 +353,7 @@
 
   // --- Custom Modal Dialog ---
   function openDialog({ title, message, inputValue = null, okText = "Confirm", danger = false }) {
+    if (activeDialogFinish) activeDialogFinish(null);
     return new Promise((resolve) => {
       const backdrop = document.getElementById("dialogModal");
       const titleEl = document.getElementById("dialogTitle");
@@ -347,15 +376,18 @@
       }
 
       backdrop.classList.remove("hidden");
-      setTimeout(() => {
+      const focusTimer = setTimeout(() => {
         if (inputValue !== null) {
           inputEl.focus();
           inputEl.select();
+        } else if (danger) {
+          cancelBtn.focus();
         } else {
           okBtn.focus();
         }
       }, 20);
 
+      let settled = false;
       const onKey = (e) => {
         if (e.key === "Escape") {
           e.preventDefault();
@@ -367,6 +399,10 @@
       };
 
       const finish = (val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(focusTimer);
+        if (activeDialogFinish === finish) activeDialogFinish = null;
         backdrop.classList.add("hidden");
         okBtn.onclick = null;
         cancelBtn.onclick = null;
@@ -377,13 +413,20 @@
         resolve(val);
       };
 
+      activeDialogFinish = finish;
       okBtn.onclick = () => finish(inputValue !== null ? inputEl.value.trim() : true);
       cancelBtn.onclick = () => finish(null);
       closeBtn.onclick = () => finish(null);
       backdrop.onclick = (e) => { if (e.target === backdrop) finish(null); };
       inputEl.onkeydown = (e) => {
-        if (e.key === "Enter") finish(inputEl.value.trim());
-        if (e.key === "Escape") finish(null);
+        if (e.key === "Enter") {
+          e.preventDefault();
+          finish(inputEl.value.trim());
+        }
+        if (e.key === "Escape") {
+          e.preventDefault();
+          finish(null);
+        }
       };
       document.addEventListener("keydown", onKey);
     });
@@ -391,16 +434,19 @@
 
   // --- Data Load ---
   async function loadAll(silent = false) {
+    const seq = ++state.loadSeq;
     try {
       const [status, backups] = await Promise.all([
         invoke("get_status"),
         invoke("list_backups"),
       ]);
+      if (seq !== state.loadSeq) return;
       state.status = status;
       state.backups = backups || [];
       ensureValidSelection();
       renderAll();
     } catch (e) {
+      if (seq !== state.loadSeq) return;
       if (!silent) toast(`Failed to load status: ${e}`, "err");
     }
   }
@@ -489,12 +535,14 @@
     renderRoster();
     renderDetail();
     renderBackups();
+    renderLog();
   }
 
   function renderRoster() {
     const st = state.status;
     const container = document.getElementById("accountRoster");
     if (!st) return;
+    const prevScrollTop = container.scrollTop;
 
     const query = (document.getElementById("searchInput").value || "").trim();
     document.getElementById("btnClearSearch").classList.toggle("hidden", !query);
@@ -525,7 +573,7 @@
       const gwk = buckets.find((b) => bucketFamily(b) === "gemini" && bucketWindow(b) === "weekly");
 
       const metricHtml = (label, b) => {
-        if (!b || typeof b.remaining_fraction !== "number") {
+        if (!b || !Number.isFinite(b.remaining_fraction)) {
           return `
             <div class="mini-metric">
               <div class="mini-metric-top"><span>${label}</span><span class="mini-pct">—</span></div>
@@ -566,6 +614,7 @@
           </div>
         </button>`;
     }).join("");
+    container.scrollTop = prevScrollTop;
 
     container.querySelectorAll(".roster-item").forEach((btn) => {
       btn.onclick = () => {
@@ -590,8 +639,8 @@
           <h1>No accounts in your vault</h1>
           <p>Capture the session currently signed into Antigravity, or sign in with another Google account to switch cleanly without re-authenticating.</p>
           <div class="empty-actions">
-            <button class="btn-solid" id="btnEmptyCapture">Capture current session</button>
-            <button class="btn-soft" id="btnEmptyAdd">Sign in with Google</button>
+            <button class="btn-solid" id="btnEmptyCapture" ${state.busy ? "disabled" : ""}>Capture current session</button>
+            <button class="btn-soft" id="btnEmptyAdd" ${state.busy ? "disabled" : ""}>Sign in with Google</button>
           </div>
         </div>`;
       document.getElementById("btnEmptyCapture").onclick = doCapture;
@@ -702,7 +751,7 @@
         .map((grp) => {
           const cells = grp.items.map((b) => {
             const label = shortLabel(b, grp.key);
-            const pct = typeof b.remaining_fraction === "number"
+            const pct = Number.isFinite(b.remaining_fraction)
               ? Math.max(0, Math.min(100, b.remaining_fraction * 100))
               : null;
             const lvl = levelForPct(pct);
@@ -847,22 +896,31 @@
     }
   }
 
+  function formatBytes(n) {
+    if (typeof n !== "number" || Number.isNaN(n)) return "";
+    if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${n} B`;
+  }
+
   function renderBackups() {
     const el = document.getElementById("backupsList");
     if (!state.backups.length) {
-      el.innerHTML = `<p class="panel-desc">No encrypted backups yet. They are created automatically before switching accounts or signing out.</p>`;
+      el.innerHTML = `<p class="sheet-empty">No encrypted backups yet. They are created automatically before switching accounts or signing out.</p>`;
       return;
     }
-    el.innerHTML = state.backups.map((b) => `
+    el.innerHTML = state.backups.map((b) => {
+      const stamp = formatLocalStamp(b.created_at) || b.created_at || "";
+      const sizeStr = formatBytes(b.size_bytes);
+      const meta = [b.email || "(unknown email)", b.reason || "switch", sizeStr, stamp].filter(Boolean).join(" · ");
+      return `
       <div class="backup-row">
         <div>
           <div class="backup-name">${esc(b.name)}</div>
-          <div class="backup-meta">
-            ${esc(b.email || "(unknown email)")} · ${esc(b.reason || "switch")} · ${b.size_bytes} bytes · ${esc(b.created_at || "")}
-          </div>
+          <div class="backup-meta" ${b.created_at ? `title="${esc(b.created_at)}"` : ""}>${esc(meta)}</div>
         </div>
-        <button class="btn-soft" data-restore="${esc(b.path)}">Restore</button>
-      </div>`).join("");
+        <button class="btn-soft" data-restore="${esc(b.path)}" ${state.busy ? "disabled" : ""}>Restore</button>
+      </div>`;
+    }).join("");
 
     el.querySelectorAll("button[data-restore]").forEach((btn) => {
       btn.onclick = () => doRestoreBackup(btn.getAttribute("data-restore"));
@@ -871,8 +929,10 @@
 
   function renderLog() {
     const el = document.getElementById("activityLog");
+    const clearBtn = document.getElementById("btnClearLog");
+    if (clearBtn) clearBtn.disabled = state.logs.length === 0;
     if (!state.logs.length) {
-      el.innerHTML = `<p class="panel-desc">No activity recorded yet.</p>`;
+      el.innerHTML = `<p class="sheet-empty">No activity recorded yet.</p>`;
       return;
     }
     el.innerHTML = state.logs
@@ -882,6 +942,7 @@
 
   // --- Actions ---
   async function doCapture() {
+    if (state.busy) return;
     setBusy(true);
     try {
       const res = await invoke("capture_current", { alias: "" });
@@ -898,6 +959,7 @@
   }
 
   async function doSwitch(accountId) {
+    if (state.busy) return;
     setBusy(true);
     try {
       const out = await invoke("switch_account", { accountId });
@@ -915,6 +977,7 @@
   }
 
   async function doSwitchBestQuota() {
+    if (state.busy) return;
     setBusy(true);
     try {
       const out = await invoke("switch_best_quota");
@@ -931,6 +994,7 @@
   }
 
   async function doRefreshOne(accountId) {
+    if (state.busy) return;
     setBusy(true, { accountId });
     try {
       const res = await invoke("refresh_account", { accountId, forceTokenRefresh: false });
@@ -946,6 +1010,7 @@
   }
 
   async function doRefreshAll() {
+    if (state.busy) return;
     setBusy(true, { refreshAll: true });
     addLog("Refreshing quotas for all saved accounts…", "info");
     try {
@@ -961,6 +1026,7 @@
   }
 
   async function doRename(accountId) {
+    if (state.busy) return;
     const acc = state.status?.accounts.find((a) => a.account_id === accountId);
     if (!acc) return;
     const val = await openDialog({
@@ -969,17 +1035,21 @@
       inputValue: acc.alias,
       okText: "Save",
     });
-    if (!val) return;
+    if (!val || state.busy) return;
+    setBusy(true);
     try {
       await invoke("rename_account", { accountId, newAlias: val });
       toast(`Renamed to '${val}'`, "ok");
       await loadAll(true);
     } catch (e) {
       toast(`Rename failed: ${e}`, "err");
+    } finally {
+      setBusy(false);
     }
   }
 
   async function doDelete(accountId) {
+    if (state.busy) return;
     const acc = state.status?.accounts.find((a) => a.account_id === accountId);
     if (!acc) return;
     const ok = await openDialog({
@@ -988,23 +1058,27 @@
       okText: "Remove",
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || state.busy) return;
+    setBusy(true);
     try {
       await invoke("delete_account", { accountId });
       toast(`Removed '${friendlyDisplayName(acc)}'`, "ok");
       await loadAll(true);
     } catch (e) {
       toast(`Remove failed: ${e}`, "err");
+    } finally {
+      setBusy(false);
     }
   }
 
   async function doRestoreBackup(backupPath) {
+    if (state.busy) return;
     const ok = await openDialog({
       title: "Restore backup",
       message: "Write this backed-up session into Antigravity's active Windows Credential Manager store?",
       okText: "Restore",
     });
-    if (!ok) return;
+    if (!ok || state.busy) return;
     setBusy(true);
     try {
       const res = await invoke("restore_backup", { backupPath });
@@ -1018,12 +1092,13 @@
   }
 
   async function doRestartApp() {
+    if (state.busy) return;
     const ok = await openDialog({
       title: "Restart Antigravity",
       message: "Close Antigravity Desktop and relaunch it now?",
       okText: "Restart",
     });
-    if (!ok) return;
+    if (!ok || state.busy) return;
     setBusy(true);
     try {
       const msg = await invoke("restart_antigravity_app");
@@ -1037,13 +1112,14 @@
   }
 
   async function doSignOut() {
+    if (state.busy) return;
     const ok = await openDialog({
       title: "Sign out active session",
       message: "Clear Antigravity's active credential from Windows Credential Manager (backed up first when auto-backup is enabled)?",
       okText: "Sign out",
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || state.busy) return;
     setBusy(true);
     try {
       const res = await invoke("sign_out_active");
@@ -1074,25 +1150,37 @@
 
   // --- OAuth Add Account Modal ---
   function openAddModal() {
+    if (state.busy) return;
+    state.selectedMode = "personal";
+    document.querySelectorAll("#modeSegment .seg-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.mode === "personal");
+    });
+    document.getElementById("wifFieldGroup").classList.add("hidden");
     document.getElementById("addAliasInput").value = "";
     document.getElementById("addWifInput").value = "";
     document.getElementById("addActivateChk").checked = false;
     document.getElementById("manualCodeInput").value = "";
     document.getElementById("oauthStartRow").classList.remove("hidden");
     document.getElementById("oauthWaitingBox").classList.add("hidden");
+    document.getElementById("btnOAuthOpenBrowser").disabled = false;
+    document.getElementById("btnOAuthCopyOnly").disabled = false;
+    document.getElementById("btnSubmitManualCode").disabled = false;
+    state.oauthStarting = false;
+    state.oauthSubmitting = false;
     state.activeOAuthUrl = "";
     document.getElementById("addModal").classList.remove("hidden");
   }
 
   async function closeAddModal() {
     document.getElementById("addModal").classList.add("hidden");
-    if (state.activeOAuthUrl) {
+    if (state.activeOAuthUrl || state.oauthStarting) {
       state.activeOAuthUrl = "";
       try { await invoke("cancel_oauth_login"); } catch (_) {}
     }
   }
 
   async function startOAuth(openBrowser) {
+    if (state.oauthStarting) return;
     const mode = state.selectedMode;
     const wifProvider = document.getElementById("addWifInput").value.trim();
     const alias = document.getElementById("addAliasInput").value.trim();
@@ -1101,6 +1189,11 @@
       toast("Enter a WIF provider resource first.", "err");
       return;
     }
+    state.oauthStarting = true;
+    const openBtn = document.getElementById("btnOAuthOpenBrowser");
+    const copyBtn = document.getElementById("btnOAuthCopyOnly");
+    openBtn.disabled = true;
+    copyBtn.disabled = true;
     try {
       const info = await invoke("start_oauth_login", {
         mode,
@@ -1109,6 +1202,10 @@
         activate,
         openBrowser,
       });
+      if (document.getElementById("addModal").classList.contains("hidden")) {
+        try { await invoke("cancel_oauth_login"); } catch (_) {}
+        return;
+      }
       state.activeOAuthUrl = info.auth_url;
       document.getElementById("oauthUrlField").value = info.auth_url;
       document.getElementById("oauthWaitingText").textContent =
@@ -1120,17 +1217,28 @@
       }
     } catch (e) {
       toast(`Failed to start OAuth login: ${e}`, "err");
+    } finally {
+      state.oauthStarting = false;
+      openBtn.disabled = false;
+      copyBtn.disabled = false;
     }
   }
 
   async function submitManualCode() {
+    if (state.oauthSubmitting) return;
     const raw = document.getElementById("manualCodeInput").value.trim();
     if (!raw) return;
+    state.oauthSubmitting = true;
+    const btn = document.getElementById("btnSubmitManualCode");
+    btn.disabled = true;
     try {
       await invoke("submit_oauth_manual_code", { codeOrUrl: raw });
       document.getElementById("oauthWaitingText").textContent = "Exchanging code & loading account…";
     } catch (e) {
       toast(`Manual code error: ${e}`, "err");
+      btn.disabled = false;
+    } finally {
+      state.oauthSubmitting = false;
     }
   }
 
@@ -1184,6 +1292,12 @@
   document.getElementById("btnOAuthOpenBrowser").onclick = () => startOAuth(true);
   document.getElementById("btnOAuthCopyOnly").onclick = () => startOAuth(false);
   document.getElementById("btnSubmitManualCode").onclick = submitManualCode;
+  document.getElementById("manualCodeInput").onkeydown = (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      submitManualCode();
+    }
+  };
   document.getElementById("btnCopyOAuthUrl").onclick = () => {
     if (state.activeOAuthUrl) copyText(state.activeOAuthUrl, "OAuth URL copied.");
   };
@@ -1256,6 +1370,8 @@
   listen("oauth:complete", async (event) => {
     const p = event.payload || {};
     state.activeOAuthUrl = "";
+    state.oauthSubmitting = false;
+    document.getElementById("btnSubmitManualCode").disabled = false;
     document.getElementById("addModal").classList.add("hidden");
     if (p.account_id) state.selectedAccountId = p.account_id;
     toast(`Added '${p.alias || p.email || "account"}'${p.activated ? " and switched active session" : ""}`, "ok");
@@ -1267,6 +1383,8 @@
   listen("oauth:error", (event) => {
     const msg = String(event.payload || "OAuth login failed");
     state.activeOAuthUrl = "";
+    state.oauthSubmitting = false;
+    document.getElementById("btnSubmitManualCode").disabled = false;
     document.getElementById("oauthStartRow").classList.remove("hidden");
     document.getElementById("oauthWaitingBox").classList.add("hidden");
     if (!msg.toLowerCase().includes("canceled")) toast(msg, "err");
@@ -1303,7 +1421,14 @@
   setInterval(() => {
     if (state.status) {
       renderRoster();
-      if (state.selectedPanel === "account") renderDetail();
+      if (state.selectedPanel === "account") {
+        const sel = window.getSelection();
+        const detailHost = document.getElementById("accountDetail");
+        const hasSelectionInDetail = !!(
+          sel && !sel.isCollapsed && detailHost && detailHost.contains(sel.anchorNode)
+        );
+        if (!hasSelectionInDetail) renderDetail();
+      }
     }
   }, 30000);
 })();

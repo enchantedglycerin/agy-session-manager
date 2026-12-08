@@ -957,13 +957,20 @@ html, body {
    ========================================================================== */
 .panel-top {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 16px;
-  margin-bottom: 14px;
+  padding-bottom: 12px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--line);
 }
-.panel-heading { margin: 0 0 4px; font-size: 20px; font-weight: 600; letter-spacing: -0.02em; }
+.panel-top .quiet-btn {
+  flex-shrink: 0;
+  margin-right: -8px;
+}
+.panel-heading { margin: 0 0 3px; font-size: 20px; font-weight: 600; letter-spacing: -0.02em; }
 .panel-desc { margin: 0; color: var(--ink-2); font-size: 12.5px; }
+.sheet-empty { margin: 0; padding: 24px 0; font-family: var(--font-sans); color: var(--ink-3); font-size: 12.5px; }
 
 .backups-list { display: flex; flex-direction: column; }
 .backup-row {

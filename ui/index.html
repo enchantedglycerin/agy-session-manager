@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Antigravity Session Manager</title>
-  <script>if (localStorage.getItem("agy_ui_theme") === "dark") document.documentElement.setAttribute("data-theme", "dark");</script>
+  <script>try { if (localStorage.getItem("agy_ui_theme") === "dark") document.documentElement.setAttribute("data-theme", "dark"); } catch (_) {}</script>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -123,7 +123,12 @@
               <h1 class="panel-heading">Backups</h1>
               <p class="panel-desc">Encrypted DPAPI snapshots saved automatically before switching accounts or signing out. The last 30 are kept.</p>
             </div>
-            <button class="btn-soft" id="btnRefreshBackups">Refresh</button>
+            <button class="quiet-btn" id="btnRefreshBackups" title="Reload backup snapshots">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>
+              </svg>
+              <span>Refresh</span>
+            </button>
           </div>
           <div class="backups-list" id="backupsList"></div>
         </div>
@@ -200,7 +205,12 @@
               <h1 class="panel-heading">Activity log</h1>
               <p class="panel-desc">Switches, refreshes, and OAuth events from this session. Tokens are never logged.</p>
             </div>
-            <button class="btn-soft" id="btnClearLog">Clear</button>
+            <button class="quiet-btn" id="btnClearLog" title="Clear session log" disabled>
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/>
+              </svg>
+              <span>Clear</span>
+            </button>
           </div>
           <div class="log-stream" id="activityLog"></div>
         </div>

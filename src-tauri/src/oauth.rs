@@ -1,6 +1,7 @@
 //! Async OAuth 2.0 + PKCE (S256) loopback listener, manual callback fallback, and token refresh.
 
 use std::collections::HashMap;
+use std::net::{Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,8 +13,8 @@ use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
-use tokio::sync::{oneshot, Mutex};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{oneshot, Mutex, OwnedSemaphorePermit, Semaphore};
 use url::Url;
 
 use crate::config::{
@@ -169,6 +170,141 @@ pub struct ActiveOAuthLogin {
     shutdown_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
 }
 
+async fn accept_optional(
+    listener: Option<&TcpListener>,
+) -> std::io::Result<(TcpStream, SocketAddr)> {
+    match listener {
+        Some(l) => l.accept().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn handle_oauth_http_connection(
+    mut stream: TcpStream,
+    expected_state: String,
+    tx_for_task: Arc<Mutex<Option<oneshot::Sender<CallbackSignal>>>>,
+    shut_for_task: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    _permit: OwnedSemaphorePermit,
+) {
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 2048];
+    let read_res = tokio::time::timeout(Duration::from_secs(5), async {
+        while buf.len() < 8192 {
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            let take = n.min(8192 - buf.len());
+            buf.extend_from_slice(&chunk[..take]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await;
+
+    if read_res.is_err() || buf.is_empty() {
+        return;
+    }
+
+    let req_str = String::from_utf8_lossy(&buf);
+    let first_line = req_str.lines().next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path_and_query = parts.next().unwrap_or("/");
+
+    if method != "GET" {
+        let _ = stream
+            .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        return;
+    }
+
+    let full_url = format!("http://localhost{path_and_query}");
+    let parsed = match Url::parse(&full_url) {
+        Ok(u) => u,
+        Err(_) => {
+            let _ = stream
+                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            return;
+        }
+    };
+
+    let qs: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+    let state_ok = parsed.path() == OAUTH_CALLBACK_PATH
+        && qs.get("state").map(|s| s == &expected_state).unwrap_or(false);
+
+    if !state_ok {
+        let body = b"Not found\n";
+        let resp = format!(
+            "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes()).await;
+        let _ = stream.write_all(body).await;
+        return;
+    }
+
+    let err = qs.get("error").cloned();
+    let code = qs.get("code").cloned();
+
+    let (title, msg) = if let Some(ref e) = err {
+        (
+            "Authentication failed",
+            format!("OAuth error: {e}. You can close this tab and try again."),
+        )
+    } else if code.as_deref().unwrap_or("").is_empty() {
+        (
+            "Authentication failed",
+            "Missing authorization code. You can close this tab.".to_string(),
+        )
+    } else {
+        (
+            "Antigravity Session Added",
+            "Authentication succeeded. You can close this tab and return to Antigravity Session Manager.".to_string(),
+        )
+    };
+
+    let safe_title = escape_html(title);
+    let safe_msg = escape_html(&msg);
+    let html = format!(
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'><title>{safe_title}</title>\
+        <style>body{{font-family:'Segoe UI Variable','Segoe UI',system-ui,sans-serif;background:#0b0c0f;color:#f3f4f6;\
+        display:flex;align-items:center;justify-content:center;height:100vh;margin:0;}}\
+        main{{background:#13161c;border:1px solid rgba(255,255,255,.09);border-radius:12px;padding:32px 40px;\
+        max-width:440px;text-align:center;box-shadow:0 24px 60px rgba(0,0,0,.55);}}h1{{font-size:18px;font-weight:600;margin:0 0 8px;color:#f9fafb;}}\
+        p{{color:#9ca3af;font-size:13.5px;margin:0;line-height:1.55;}}</style></head>\
+        <body><main><h1>{safe_title}</h1><p>{safe_msg}</p></main></body></html>\n"
+    );
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\n\
+         Referrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nContent-Type: text/html; charset=utf-8\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+        html.len(),
+        html
+    );
+    let _ = stream.write_all(resp.as_bytes()).await;
+    let _ = stream.shutdown().await;
+
+    if let Some(tx) = tx_for_task.lock().await.take() {
+        if let Some(e) = err {
+            let _ = tx.send(CallbackSignal::Error(format!("OAuth provider error: {e}")));
+        } else if let Some(c) = code.filter(|s| !s.is_empty()) {
+            let _ = tx.send(CallbackSignal::Code {
+                code: c,
+                port_override: None,
+            });
+        } else {
+            let _ = tx.send(CallbackSignal::Error("Missing authorization code".into()));
+        }
+        if let Some(shut) = shut_for_task.lock().await.take() {
+            let _ = shut.send(());
+        }
+    }
+}
+
 impl ActiveOAuthLogin {
     pub async fn start(
         mode: &str,
@@ -183,13 +319,17 @@ impl ActiveOAuthLogin {
         wif_provider: &str,
     ) -> Result<(Arc<Self>, oneshot::Receiver<CallbackSignal>), String> {
         let mode = cfg.mode;
-        let listener = TcpListener::bind("127.0.0.1:0")
+        let v4_listener = TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(|e| format!("Failed to bind local OAuth callback port: {e}"))?;
-        let port = listener
+        let port = v4_listener
             .local_addr()
             .map_err(|e| format!("Failed to read bound port: {e}"))?
             .port();
+        // Best-effort IPv6 loopback on the same port so Windows `localhost` resolves immediately.
+        let v6_listener = TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, port)))
+            .await
+            .ok();
 
         let verifier = generate_code_verifier();
         let challenge = compute_s256_challenge(&verifier);
@@ -205,97 +345,39 @@ impl ActiveOAuthLogin {
 
         let expected_state = state.clone();
         let tx_for_task = sig_tx_shared.clone();
+        let shut_for_task = shut_tx_shared.clone();
+        let conn_sem = Arc::new(Semaphore::new(16));
 
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     _ = &mut shut_rx => break,
-                    accept_res = listener.accept() => {
-                        let Ok((mut stream, _addr)) = accept_res else {
+                    accept_res = v4_listener.accept() => {
+                        let Ok((stream, _addr)) = accept_res else {
                             break;
                         };
-                        let mut buf = [0u8; 8192];
-                        let n = match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await {
-                            Ok(Ok(n)) if n > 0 => n,
-                            _ => continue,
-                        };
-                        let req_str = String::from_utf8_lossy(&buf[..n]);
-                        let first_line = req_str.lines().next().unwrap_or("");
-                        let mut parts = first_line.split_whitespace();
-                        let method = parts.next().unwrap_or("");
-                        let path_and_query = parts.next().unwrap_or("/");
-
-                        if method != "GET" {
-                            let _ = stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
-                            continue;
+                        if let Ok(permit) = conn_sem.clone().try_acquire_owned() {
+                            tokio::spawn(handle_oauth_http_connection(
+                                stream,
+                                expected_state.clone(),
+                                tx_for_task.clone(),
+                                shut_for_task.clone(),
+                                permit,
+                            ));
                         }
-
-                        let full_url = format!("http://localhost{path_and_query}");
-                        let parsed = match Url::parse(&full_url) {
-                            Ok(u) => u,
-                            Err(_) => {
-                                let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
-                                continue;
-                            }
-                        };
-
-                        let qs: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
-                        let state_ok = parsed.path() == OAUTH_CALLBACK_PATH
-                            && qs.get("state").map(|s| s == &expected_state).unwrap_or(false);
-
-                        if !state_ok {
-                            let body = b"Not found\n";
-                            let resp = format!(
-                                "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                body.len()
-                            );
-                            let _ = stream.write_all(resp.as_bytes()).await;
-                            let _ = stream.write_all(body).await;
-                            continue;
-                        }
-
-                        let err = qs.get("error").cloned();
-                        let code = qs.get("code").cloned();
-
-                        let (title, msg) = if let Some(ref e) = err {
-                            ("Authentication failed", format!("OAuth error: {e}. You can close this tab and try again."))
-                        } else if code.as_deref().unwrap_or("").is_empty() {
-                            ("Authentication failed", "Missing authorization code. You can close this tab.".to_string())
-                        } else {
-                            ("Antigravity Session Added", "Authentication succeeded. You can close this tab and return to Antigravity Session Manager.".to_string())
-                        };
-
-                        let safe_title = escape_html(title);
-                        let safe_msg = escape_html(&msg);
-                        let html = format!(
-                            "<!doctype html><html lang='en'><head><meta charset='utf-8'><title>{safe_title}</title>\
-                            <style>body{{font-family:'Segoe UI Variable','Segoe UI',system-ui,sans-serif;background:#0b0c0f;color:#f3f4f6;\
-                            display:flex;align-items:center;justify-content:center;height:100vh;margin:0;}}\
-                            main{{background:#13161c;border:1px solid rgba(255,255,255,.09);border-radius:12px;padding:32px 40px;\
-                            max-width:440px;text-align:center;box-shadow:0 24px 60px rgba(0,0,0,.55);}}h1{{font-size:18px;font-weight:600;margin:0 0 8px;color:#f9fafb;}}\
-                            p{{color:#9ca3af;font-size:13.5px;margin:0;line-height:1.55;}}</style></head>\
-                            <body><main><h1>{safe_title}</h1><p>{safe_msg}</p></main></body></html>\n"
-                        );
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\n\
-                             Referrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nContent-Type: text/html; charset=utf-8\r\n\
-                             Content-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            html.len(),
-                            html
-                        );
-                        let _ = stream.write_all(resp.as_bytes()).await;
-                        let _ = stream.shutdown().await;
-
-                        if let Some(tx) = tx_for_task.lock().await.take() {
-                            if let Some(e) = err {
-                                let _ = tx.send(CallbackSignal::Error(format!("OAuth provider error: {e}")));
-                            } else if let Some(c) = code.filter(|s| !s.is_empty()) {
-                                let _ = tx.send(CallbackSignal::Code { code: c, port_override: None });
-                            } else {
-                                let _ = tx.send(CallbackSignal::Error("Missing authorization code".into()));
+                    }
+                    accept_res = accept_optional(v6_listener.as_ref()) => {
+                        if let Ok((stream, _addr)) = accept_res {
+                            if let Ok(permit) = conn_sem.clone().try_acquire_owned() {
+                                tokio::spawn(handle_oauth_http_connection(
+                                    stream,
+                                    expected_state.clone(),
+                                    tx_for_task.clone(),
+                                    shut_for_task.clone(),
+                                    permit,
+                                ));
                             }
                         }
-                        break;
                     }
                 }
             }
@@ -593,6 +675,48 @@ mod tests {
 
         match rx.await.unwrap() {
             CallbackSignal::Code { code, .. } => assert_eq!(code, "VALID_CODE"),
+            other => panic!("unexpected callback signal: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_preconnect_socket_does_not_stall_real_callback() {
+        let test_cfg = OAuthClientConfig {
+            mode: "personal",
+            authorize_url: "https://accounts.google.com/o/oauth2/v2/auth",
+            token_url: "https://oauth2.googleapis.com/token",
+            client_id: "test-client-id.apps.googleusercontent.com".into(),
+            client_secret: "test-client-secret".into(),
+            scopes: &["openid", "email"],
+            default_prompt: Some("select_account consent"),
+        };
+        let (sess, rx) = ActiveOAuthLogin::start_with_config(&test_cfg, "").await.unwrap();
+        let port = sess.callback_port;
+        let state = sess.state.clone();
+
+        // Hold open an idle TCP connection (browser speculative preconnect) without sending bytes.
+        let _idle = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let http = reqwest::Client::new();
+        let resp = http
+            .get(format!(
+                "http://127.0.0.1:{port}/auth/callback?code=FAST_CODE&state={state}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "Idle preconnect stalled OAuth callback for {:?}",
+            started.elapsed()
+        );
+
+        match rx.await.unwrap() {
+            CallbackSignal::Code { code, .. } => assert_eq!(code, "FAST_CODE"),
             other => panic!("unexpected callback signal: {other:?}"),
         }
     }

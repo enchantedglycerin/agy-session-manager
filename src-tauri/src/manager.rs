@@ -1,6 +1,7 @@
 //! High-level async SessionManager service shared by Tauri IPC commands and the system tray.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,9 +9,7 @@ use serde::Serialize;
 
 use crate::cloudcode::{fetch_account_quota, fetch_google_userinfo};
 use crate::config::{auth_method_for_mode, APP_TARGET_VERSION, WINCRED_TARGET_NAME};
-use crate::models::{
-    parse_rfc3339, random_hex, utc_now_iso, AccountRecord, VaultSettings,
-};
+use crate::models::{random_hex, utc_now_iso, AccountRecord, VaultSettings};
 use crate::oauth::{refresh_oauth_token, OAuthLoginResult};
 use crate::process_ctrl::{get_process_status, restart_antigravity, AppProcessStatus};
 use crate::storage::{ActiveStorageState, AntigravityTokenStore, WriteResult};
@@ -68,6 +67,8 @@ pub struct SessionManager {
     pub vault: Arc<SessionVault>,
     pub token_store: Arc<AntigravityTokenStore>,
     pub http: reqwest::Client,
+    op_lock: tokio::sync::Mutex<()>,
+    minimize_to_tray_cache: AtomicBool,
 }
 
 impl SessionManager {
@@ -77,11 +78,29 @@ impl SessionManager {
             .timeout(Duration::from_secs(20))
             .build()
             .expect("Failed to construct reqwest native-tls HTTP client");
+        let vault = Arc::new(SessionVault::new(vault_dir));
+        let min_tray = vault
+            .load()
+            .map(|d| d.settings.minimize_to_tray)
+            .unwrap_or(true);
         Self {
-            vault: Arc::new(SessionVault::new(vault_dir)),
+            vault,
             token_store: Arc::new(AntigravityTokenStore::default_windows()),
             http,
+            op_lock: tokio::sync::Mutex::new(()),
+            minimize_to_tray_cache: AtomicBool::new(min_tray),
         }
+    }
+
+    pub fn minimize_to_tray(&self) -> bool {
+        self.minimize_to_tray_cache.load(Ordering::Relaxed)
+    }
+
+    pub fn update_settings(&self, settings: VaultSettings) -> Result<VaultSettings, String> {
+        let saved = self.vault.update_settings(settings)?;
+        self.minimize_to_tray_cache
+            .store(saved.minimize_to_tray, Ordering::Relaxed);
+        Ok(saved)
     }
 
     pub fn diagnostics(&self) -> DiagnosticsInfo {
@@ -96,6 +115,8 @@ impl SessionManager {
 
     pub fn get_status(&self, include_process: bool) -> Result<ManagerStatus, String> {
         let data = self.vault.load()?;
+        self.minimize_to_tray_cache
+            .store(data.settings.minimize_to_tray, Ordering::Relaxed);
         let active_storage = self.token_store.read_active();
         let active_account_id = active_storage
             .stored_token
@@ -309,15 +330,21 @@ impl SessionManager {
             notes: String::new(),
         };
 
-        let (warnings, _) = self.enrich_record_online(&mut record).await;
+        let (mut warnings, _) = self.enrich_record_online(&mut record).await;
 
         let saved = self.vault.upsert_account(record)?;
         let switch_out = if activate {
-            Some(self.switch_to(&saved.account_id, false, None).await?)
+            let sw = self.switch_to(&saved.account_id, false, None).await?;
+            warnings.extend(sw.warnings.clone());
+            Some(sw)
         } else {
             None
         };
-        Ok((saved, warnings, switch_out))
+        let final_record = switch_out
+            .as_ref()
+            .map(|sw| sw.account.clone())
+            .unwrap_or(saved);
+        Ok((final_record, warnings, switch_out))
     }
 
     async fn refresh_record_in_memory(
@@ -369,7 +396,10 @@ impl SessionManager {
         let (updated, warnings) = self
             .refresh_record_in_memory(record, force_token_refresh)
             .await;
-        let saved = self.vault.upsert_account(updated)?;
+        let saved = self
+            .vault
+            .update_existing_account(updated, false)?
+            .ok_or_else(|| "Account was removed while refreshing".to_string())?;
         Ok(AccountActionOutcome {
             account: saved,
             warnings,
@@ -415,7 +445,7 @@ impl SessionManager {
             }
         }
 
-        self.vault.upsert_accounts_batch(to_save)?;
+        self.vault.update_existing_accounts_batch(to_save)?;
         Ok(lines)
     }
 
@@ -425,8 +455,17 @@ impl SessionManager {
         refresh_before_switch: bool,
         restart_override: Option<bool>,
     ) -> Result<SwitchOutcome, String> {
-        let data = self.vault.load()?;
-        let settings = data.settings.clone();
+        let _op = self.op_lock.lock().await;
+        self.switch_to_locked(selector, refresh_before_switch, restart_override)
+            .await
+    }
+
+    async fn switch_to_locked(
+        &self,
+        selector: &str,
+        refresh_before_switch: bool,
+        restart_override: Option<bool>,
+    ) -> Result<SwitchOutcome, String> {
         let mut target = self
             .vault
             .find_account(selector)?
@@ -444,33 +483,32 @@ impl SessionManager {
             }
         }
 
+        // Load fresh vault state after any network wait so settings and outgoing accounts are current.
+        let data = self.vault.load()?;
+        let settings = data.settings.clone();
+
         // Backup currently active token & sync back fresher token rotated by Antigravity
         let prev_state = self.token_store.read_active();
         let mut backup_path: Option<String> = None;
         let mut same_email = false;
 
         if let Some(prev_tok) = prev_state.stored_token.filter(|t| t.has_credentials()) {
-            if !prev_tok.id_token_email.is_empty() && !target.email.is_empty() {
-                same_email = prev_tok.id_token_email.eq_ignore_ascii_case(&target.email);
-            }
+            same_email = (!prev_tok.id_token_email.is_empty()
+                && !target.email.is_empty()
+                && prev_tok.id_token_email.eq_ignore_ascii_case(&target.email))
+                || target.matches_stored_token(&prev_tok);
             if settings.auto_backup_on_switch {
                 match self.vault.save_active_backup(&prev_tok, "pre_switch") {
                     Ok(p) => backup_path = Some(p.to_string_lossy().to_string()),
                     Err(e) => warnings.push(format!("Backup failed: {e}")),
                 }
             }
-            for mut acc in data.accounts {
-                if acc.account_id != target.account_id && acc.matches_stored_token(&prev_tok) {
-                    if let (Some(p_tok), Some(a_tok)) = (&prev_tok.token, &acc.stored_token.token) {
-                        let prev_exp = parse_rfc3339(&p_tok.expiry);
-                        let acc_exp = parse_rfc3339(&a_tok.expiry);
-                        if prev_exp.is_some() && (acc_exp.is_none() || prev_exp > acc_exp) {
-                            acc.stored_token.token = Some(p_tok.clone());
-                            acc.updated_at = utc_now_iso();
-                            let _ = self.vault.upsert_account(acc);
-                        }
+            if let Some(p_tok) = prev_tok.token.as_ref() {
+                for acc in &data.accounts {
+                    if acc.account_id != target.account_id && acc.matches_stored_token(&prev_tok) {
+                        let _ = self.vault.sync_token_if_newer(&acc.account_id, p_tok);
+                        break;
                     }
-                    break;
                 }
             }
         }
@@ -491,7 +529,10 @@ impl SessionManager {
         }
 
         target.last_switched_at = utc_now_iso();
-        let saved = self.vault.upsert_account(target)?;
+        let saved = self
+            .vault
+            .update_existing_account(target.clone(), true)?
+            .unwrap_or(target);
 
         let do_restart = restart_override.unwrap_or(settings.restart_on_switch);
         let (restarted_app, restart_message) = if do_restart {
@@ -523,6 +564,7 @@ impl SessionManager {
     }
 
     pub async fn switch_to_best_quota(&self) -> Result<SwitchOutcome, String> {
+        let _op = self.op_lock.lock().await;
         let st = self.get_status(false)?;
         if st.accounts.is_empty() {
             return Err("No saved accounts in vault".into());
@@ -575,51 +617,69 @@ impl SessionManager {
             }
         }
 
-        self.switch_to(&best.account_id, true, None).await
+        self.switch_to_locked(&best.account_id, true, None).await
     }
 
     pub fn list_backups(&self) -> Vec<BackupEntry> {
         self.vault.list_backups()
     }
 
-    pub fn restore_backup(&self, backup_path: Option<&str>) -> Result<RestoreBackupOutcome, String> {
-        let target_path = if let Some(p) = backup_path.filter(|s| !s.trim().is_empty()) {
-            PathBuf::from(p)
-        } else {
-            let list = self.vault.list_backups();
-            let first = list
-                .first()
-                .ok_or_else(|| "No encrypted session backups found".to_string())?;
-            PathBuf::from(&first.path)
-        };
-        let stored = self.vault.load_backup(&target_path)?;
-        let write_result = self.token_store.write_active(&stored, true)?;
-        let name = target_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default()
-            .to_string();
-        Ok(RestoreBackupOutcome {
-            backup_name: name,
-            write_result,
+    pub async fn restore_backup(&self, backup_path: Option<&str>) -> Result<RestoreBackupOutcome, String> {
+        let _op = self.op_lock.lock().await;
+        let vault = self.vault.clone();
+        let store = self.token_store.clone();
+        let path_owned = backup_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        tokio::task::spawn_blocking(move || {
+            let target_path = if let Some(p) = path_owned {
+                p
+            } else {
+                let list = vault.list_backups();
+                let first = list
+                    .first()
+                    .ok_or_else(|| "No encrypted session backups found".to_string())?;
+                PathBuf::from(&first.path)
+            };
+            let stored = vault.load_backup(&target_path)?;
+            let write_result = store.write_active(&stored, true)?;
+            let name = target_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string();
+            Ok(RestoreBackupOutcome {
+                backup_name: name,
+                write_result,
+            })
         })
+        .await
+        .map_err(|e| format!("Restore worker error: {e}"))?
     }
 
-    pub fn sign_out_active(&self) -> Result<SignOutOutcome, String> {
-        let settings = self.vault.load()?.settings;
-        let state = self.token_store.read_active();
-        let mut backup_path = None;
-        if settings.auto_backup_on_switch {
-            if let Some(st) = state.stored_token.filter(|t| t.has_credentials()) {
-                let p = self.vault.save_active_backup(&st, "signout")?;
-                backup_path = Some(p.to_string_lossy().to_string());
+    pub async fn sign_out_active(&self) -> Result<SignOutOutcome, String> {
+        let _op = self.op_lock.lock().await;
+        let vault = self.vault.clone();
+        let store = self.token_store.clone();
+        tokio::task::spawn_blocking(move || {
+            let settings = vault.load()?.settings;
+            let state = store.read_active();
+            let mut backup_path = None;
+            if settings.auto_backup_on_switch {
+                if let Some(st) = state.stored_token.filter(|t| t.has_credentials()) {
+                    let p = vault.save_active_backup(&st, "signout")?;
+                    backup_path = Some(p.to_string_lossy().to_string());
+                }
             }
-        }
-        let cleared = self.token_store.clear_active(true);
-        Ok(SignOutOutcome {
-            cleared,
-            backup_path,
+            let cleared = store.clear_active(true);
+            Ok(SignOutOutcome {
+                cleared,
+                backup_path,
+            })
         })
+        .await
+        .map_err(|e| format!("Sign-out worker error: {e}"))?
     }
 }
 
@@ -656,6 +716,8 @@ mod tests {
             vault: vault.clone(),
             token_store: store.clone(),
             http: reqwest::Client::new(),
+            op_lock: tokio::sync::Mutex::new(()),
+            minimize_to_tray_cache: AtomicBool::new(true),
         };
 
         let st_a = StoredToken {
@@ -705,7 +767,7 @@ mod tests {
             "beta@gmail.com"
         );
 
-        let restored = mgr.restore_backup(None).unwrap();
+        let restored = mgr.restore_backup(None).await.unwrap();
         assert_eq!(restored.write_result.backend_used, "wincred");
         assert_eq!(
             store.read_active().stored_token.unwrap().id_token_email,
@@ -802,6 +864,131 @@ mod tests {
         }
         let data = vault.load().unwrap();
         assert_eq!(data.accounts.len(), 8);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn refresh_batch_preserves_renames_skips_deleted_and_keeps_cached_quota() {
+        let tmp = env::temp_dir().join(format!("agy_sm_reg_test_{}", random_hex(6)));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let vault = Arc::new(SessionVault::new(Some(tmp.join("vault"))));
+        let mem = Arc::new(MemoryKeyringBackend::default());
+        let scope = tmp.join("appdata").join("antigravity").join("credential-user-scope");
+        fs::create_dir_all(scope.parent().unwrap()).unwrap();
+        fs::write(&scope, "scope-keep").unwrap();
+
+        let store = Arc::new(AntigravityTokenStore {
+            keyring: mem,
+            fallback_file: tmp.join(".gemini").join("jetski-standalone-oauth-token"),
+            keyring_marker: tmp.join(".gemini").join("cache").join("marker"),
+            plugin_scope_file: scope.clone(),
+            target_name: WINCRED_TARGET_NAME.into(),
+            username: KEYRING_USER.into(),
+            force_file_override: Some(false),
+        });
+        let mgr = SessionManager {
+            vault: vault.clone(),
+            token_store: store.clone(),
+            http: reqwest::Client::new(),
+            op_lock: tokio::sync::Mutex::new(()),
+            minimize_to_tray_cache: AtomicBool::new(true),
+        };
+
+        let make_rec = |id: &str, alias: &str, email: &str, rt: &str| AccountRecord {
+            account_id: id.into(),
+            alias: alias.into(),
+            email: email.into(),
+            mode: "personal".into(),
+            stored_token: StoredToken {
+                token: Some(OAuthToken {
+                    access_token: format!("at_{id}"),
+                    refresh_token: rt.into(),
+                    expiry: "2030-01-01T00:00:00Z".into(),
+                    ..Default::default()
+                }),
+                id_token_email: email.into(),
+                ..Default::default()
+            },
+            quota: Some(QuotaSnapshot {
+                checked_at: "2026-12-08T00:00:00Z".into(),
+                buckets: vec![crate::models::QuotaBucket {
+                    bucket_id: "gemini-5h".into(),
+                    group_name: "Gemini".into(),
+                    display_name: "5h Limit".into(),
+                    remaining_fraction: Some(0.8),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let a1 = vault
+            .upsert_account(make_rec("a1", "Old Alias", "a1@gmail.com", "rt_1"))
+            .unwrap();
+        let a2 = vault
+            .upsert_account(make_rec("a2", "To Delete", "a2@gmail.com", "rt_2"))
+            .unwrap();
+
+        // Simulate user renaming a1 and deleting a2 while a background refresh held pre-edit snapshots.
+        vault.rename_account("a1", "Renamed Live").unwrap();
+        vault.delete_account("a2").unwrap();
+
+        let mut stale_a1 = a1.clone();
+        stale_a1.quota = Some(QuotaSnapshot {
+            checked_at: "2026-12-08T01:00:00Z".into(),
+            buckets: Vec::new(),
+            error: "retrieveUserQuotaSummary HTTP 503".into(),
+            ..Default::default()
+        });
+        vault
+            .update_existing_accounts_batch(vec![stale_a1, a2])
+            .unwrap();
+
+        let loaded = vault.load().unwrap();
+        assert_eq!(loaded.accounts.len(), 1, "deleted account must not be resurrected");
+        assert_eq!(loaded.accounts[0].alias, "Renamed Live", "live alias must not be clobbered");
+        let kept_q = loaded.accounts[0].quota.as_ref().unwrap();
+        assert_eq!(kept_q.buckets.len(), 1, "cached quota buckets must survive transient error");
+        assert!(kept_q.error.contains("HTTP 503"));
+
+        // Failed capture upsert must also preserve cached buckets.
+        let mut capture_rec = make_rec("new_id", "", "a1@gmail.com", "rt_1");
+        capture_rec.quota = Some(QuotaSnapshot {
+            buckets: Vec::new(),
+            error: "loadCodeAssist failed (HTTP 0)".into(),
+            ..Default::default()
+        });
+        let saved_cap = vault.upsert_account(capture_rec).unwrap();
+        assert_eq!(saved_cap.quota.as_ref().unwrap().buckets.len(), 1);
+        assert!(saved_cap.quota.as_ref().unwrap().error.contains("HTTP 0"));
+
+        // Re-applying active session when active StoredToken lacks id_token_email still matches by token
+        // and must NOT delete credential-user-scope.
+        let active_no_email = StoredToken {
+            token: Some(OAuthToken {
+                access_token: "at_a1".into(),
+                refresh_token: "rt_1".into(),
+                expiry: "2030-01-01T00:00:00Z".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        store.write_active(&active_no_email, false).unwrap();
+        let sw = mgr.switch_to("a1", false, Some(false)).await.unwrap();
+        assert!(!sw.write_result.cleared_plugin_scope);
+        assert!(scope.exists());
+
+        // Path traversal / outside-directory backup restore must be rejected.
+        let outside = tmp.join("backup-evil.dpapi");
+        fs::write(&outside, b"AGYV1\nfake").unwrap();
+        let err = mgr
+            .restore_backup(Some(outside.to_str().unwrap()))
+            .await
+            .unwrap_err();
+        assert!(err.contains("outside the vault backups directory"));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

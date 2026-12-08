@@ -97,7 +97,8 @@ fn rebuild_tray_menu_from_status(app: &AppHandle, st: &ManagerStatus) {
                 (false, None) => format!(" ({tier_lbl})"),
                 (true, None) => String::new(),
             };
-            let label = format!("{prefix}{}{q_str}", acc.alias);
+            let escaped_alias = acc.alias.replace('&', "&&");
+            let label = format!("{prefix}{escaped_alias}{q_str}");
             let id = format!("switch:{}", acc.account_id);
             if let Ok(item) = MenuItem::with_id(app, id, label, true, None::<&str>) {
                 let _ = menu.append(&item);
@@ -127,8 +128,9 @@ fn rebuild_tray_menu_from_status(app: &AppHandle, st: &ManagerStatus) {
     let _ = tray.set_menu(Some(menu));
 }
 
-fn rebuild_tray_menu(app: &AppHandle, mgr: &SessionManager) {
-    if let Ok(st) = mgr.get_status(false) {
+async fn rebuild_tray_menu_async(app: &AppHandle, mgr: &Arc<SessionManager>) {
+    let m = Arc::clone(mgr);
+    if let Ok(Ok(st)) = tokio::task::spawn_blocking(move || m.get_status(false)).await {
         rebuild_tray_menu_from_status(app, &st);
     }
 }
@@ -150,7 +152,7 @@ async fn capture_current(
     alias: String,
 ) -> Result<AccountActionOutcome, String> {
     let out = state.manager.capture_current(&alias, true).await?;
-    rebuild_tray_menu(&app, &state.manager);
+    rebuild_tray_menu_async(&app, &state.manager).await;
     Ok(out)
 }
 
@@ -161,7 +163,7 @@ async fn switch_account(
     account_id: String,
 ) -> Result<SwitchOutcome, String> {
     let out = state.manager.switch_to(&account_id, true, None).await?;
-    rebuild_tray_menu(&app, &state.manager);
+    rebuild_tray_menu_async(&app, &state.manager).await;
     Ok(out)
 }
 
@@ -171,7 +173,7 @@ async fn switch_best_quota(
     state: State<'_, AppState>,
 ) -> Result<SwitchOutcome, String> {
     let out = state.manager.switch_to_best_quota().await?;
-    rebuild_tray_menu(&app, &state.manager);
+    rebuild_tray_menu_async(&app, &state.manager).await;
     Ok(out)
 }
 
@@ -186,7 +188,7 @@ async fn refresh_account(
         .manager
         .refresh_account(&account_id, force_token_refresh)
         .await?;
-    rebuild_tray_menu(&app, &state.manager);
+    rebuild_tray_menu_async(&app, &state.manager).await;
     Ok(out)
 }
 
@@ -196,7 +198,7 @@ async fn refresh_all_accounts(
     state: State<'_, AppState>,
 ) -> Result<Vec<String>, String> {
     let lines = state.manager.refresh_all_accounts().await?;
-    rebuild_tray_menu(&app, &state.manager);
+    rebuild_tray_menu_async(&app, &state.manager).await;
     Ok(lines)
 }
 
@@ -211,7 +213,7 @@ async fn rename_account(
     let rec = tokio::task::spawn_blocking(move || mgr.vault.rename_account(&account_id, &new_alias))
         .await
         .map_err(|e| format!("Rename task error: {e}"))??;
-    rebuild_tray_menu(&app, &state.manager);
+    rebuild_tray_menu_async(&app, &state.manager).await;
     Ok(rec)
 }
 
@@ -225,7 +227,7 @@ async fn delete_account(
     let rec = tokio::task::spawn_blocking(move || mgr.vault.delete_account(&account_id))
         .await
         .map_err(|e| format!("Delete task error: {e}"))??;
-    rebuild_tray_menu(&app, &state.manager);
+    rebuild_tray_menu_async(&app, &state.manager).await;
     Ok(rec)
 }
 
@@ -235,7 +237,7 @@ async fn update_settings(
     settings: VaultSettings,
 ) -> Result<VaultSettings, String> {
     let mgr = state.manager.clone();
-    tokio::task::spawn_blocking(move || mgr.vault.update_settings(settings))
+    tokio::task::spawn_blocking(move || mgr.update_settings(settings))
         .await
         .map_err(|e| format!("Settings task error: {e}"))?
 }
@@ -254,11 +256,11 @@ async fn restore_backup(
     state: State<'_, AppState>,
     backup_path: Option<String>,
 ) -> Result<RestoreBackupOutcome, String> {
-    let mgr = state.manager.clone();
-    let out = tokio::task::spawn_blocking(move || mgr.restore_backup(backup_path.as_deref()))
-        .await
-        .map_err(|e| format!("Restore task error: {e}"))??;
-    rebuild_tray_menu(&app, &state.manager);
+    let out = state
+        .manager
+        .restore_backup(backup_path.as_deref())
+        .await?;
+    rebuild_tray_menu_async(&app, &state.manager).await;
     Ok(out)
 }
 
@@ -267,11 +269,8 @@ async fn sign_out_active(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<SignOutOutcome, String> {
-    let mgr = state.manager.clone();
-    let out = tokio::task::spawn_blocking(move || mgr.sign_out_active())
-        .await
-        .map_err(|e| format!("Sign-out task error: {e}"))??;
-    rebuild_tray_menu(&app, &state.manager);
+    let out = state.manager.sign_out_active().await?;
+    rebuild_tray_menu_async(&app, &state.manager).await;
     Ok(out)
 }
 
@@ -305,11 +304,11 @@ async fn start_oauth_login(
     let (login_handle, rx) = ActiveOAuthLogin::start(&mode, &wif_provider).await?;
     let info = login_handle.info();
 
+    *state.active_oauth.lock().await = Some(login_handle.clone());
+
     if open_browser {
         let _ = open_external_url(&info.auth_url);
     }
-
-    *state.active_oauth.lock().await = Some(login_handle.clone());
 
     let mgr = state.manager.clone();
     let slot = state.active_oauth.clone();
@@ -332,7 +331,7 @@ async fn start_oauth_login(
         match outcome {
             Ok(oauth_res) => match mgr.add_from_oauth_result(oauth_res, &alias, activate).await {
                 Ok((rec, warnings, sw)) => {
-                    rebuild_tray_menu(&app_clone, &mgr);
+                    rebuild_tray_menu_async(&app_clone, &mgr).await;
                     let _ = app_clone.emit(
                         "oauth:complete",
                         OAuthCompletePayload {
@@ -421,7 +420,7 @@ fn main() {
                         tauri::async_runtime::spawn(async move {
                             match m.capture_current("", true).await {
                                 Ok(res) => {
-                                    rebuild_tray_menu(&ah, &m);
+                                    rebuild_tray_menu_async(&ah, &m).await;
                                     let _ = ah.emit(
                                         "state:changed",
                                         StateChangedPayload {
@@ -447,7 +446,7 @@ fn main() {
                         tauri::async_runtime::spawn(async move {
                             match m.switch_to_best_quota().await {
                                 Ok(out) => {
-                                    rebuild_tray_menu(&ah, &m);
+                                    rebuild_tray_menu_async(&ah, &m).await;
                                     let _ = ah.emit(
                                         "state:changed",
                                         StateChangedPayload {
@@ -491,7 +490,7 @@ fn main() {
                         tauri::async_runtime::spawn(async move {
                             match m.switch_to(&aid, true, None).await {
                                 Ok(out) => {
-                                    rebuild_tray_menu(&ah, &m);
+                                    rebuild_tray_menu_async(&ah, &m).await;
                                     let _ = ah.emit(
                                         "state:changed",
                                         StateChangedPayload {
@@ -515,19 +514,17 @@ fn main() {
                 })
                 .build(app)?;
 
-            rebuild_tray_menu(app.handle(), &mgr);
+            let init_app = app.handle().clone();
+            let init_mgr = mgr.clone();
+            tauri::async_runtime::spawn(async move {
+                rebuild_tray_menu_async(&init_app, &init_mgr).await;
+            });
             Ok(())
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<AppState>();
-                let min_tray = state
-                    .manager
-                    .vault
-                    .load()
-                    .map(|d| d.settings.minimize_to_tray)
-                    .unwrap_or(true);
-                if min_tray {
+                if state.manager.minimize_to_tray() {
                     api.prevent_close();
                     let _ = window.hide();
                 }

@@ -127,14 +127,14 @@ pub fn restart_antigravity(wait_exit_sec: u64) -> Result<String, String> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-    }
 
-    let deadline = Instant::now() + Duration::from_secs(wait_exit_sec);
-    while Instant::now() < deadline {
-        if !get_process_status().is_running {
-            break;
+        let deadline = Instant::now() + Duration::from_secs(wait_exit_sec);
+        while Instant::now() < deadline {
+            if !get_process_status().is_running {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
         }
-        std::thread::sleep(Duration::from_millis(200));
     }
 
     let cur = get_process_status();

@@ -10,7 +10,10 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::config::default_vault_dir;
-use crate::models::{random_hex, utc_now_iso, AccountRecord, StoredToken, VaultData, VaultSettings};
+use crate::models::{
+    parse_rfc3339, random_hex, utc_now_iso, AccountRecord, OAuthToken, QuotaSnapshot, StoredToken,
+    VaultData, VaultSettings,
+};
 use crate::storage::atomic_write_bytes;
 use crate::win32_cred::{dpapi_protect, dpapi_unprotect};
 
@@ -113,6 +116,35 @@ impl SessionVault {
         self.save_unlocked(data)
     }
 
+    fn merge_quota(
+        incoming: Option<QuotaSnapshot>,
+        existing: Option<&QuotaSnapshot>,
+    ) -> Option<QuotaSnapshot> {
+        match (incoming, existing) {
+            (None, Some(prev)) => Some(prev.clone()),
+            (Some(inc), Some(prev))
+                if inc.buckets.is_empty() && !inc.error.is_empty() && !prev.buckets.is_empty() =>
+            {
+                let mut kept = prev.clone();
+                kept.error = inc.error;
+                if !inc.tier_id.is_empty() {
+                    kept.tier_id = inc.tier_id;
+                }
+                if !inc.tier_name.is_empty() {
+                    kept.tier_name = inc.tier_name;
+                }
+                if !inc.project_id.is_empty() {
+                    kept.project_id = inc.project_id;
+                }
+                if !inc.g1_tier.is_empty() {
+                    kept.g1_tier = inc.g1_tier;
+                }
+                Some(kept)
+            }
+            (inc, _) => inc,
+        }
+    }
+
     fn merge_record_into(data: &mut VaultData, mut record: AccountRecord) -> AccountRecord {
         record.updated_at = utc_now_iso();
 
@@ -154,9 +186,7 @@ impl SessionVault {
             if record.last_switched_at.is_empty() {
                 record.last_switched_at = existing.last_switched_at.clone();
             }
-            if record.quota.is_none() && existing.quota.is_some() {
-                record.quota = existing.quota.clone();
-            }
+            record.quota = Self::merge_quota(record.quota.take(), existing.quota.as_ref());
             data.accounts[idx] = record.clone();
         } else {
             if record.account_id.is_empty() {
@@ -175,6 +205,37 @@ impl SessionVault {
         record
     }
 
+    /// Merge refreshed/updated runtime fields into an existing account by `account_id` only.
+    /// Never resurrects deleted accounts and preserves concurrent user edits (`alias`, `notes`,
+    /// and `last_switched_at` unless `update_last_switched` is true).
+    fn apply_existing_update(
+        data: &mut VaultData,
+        record: AccountRecord,
+        update_last_switched: bool,
+    ) -> Option<AccountRecord> {
+        let idx = data
+            .accounts
+            .iter()
+            .position(|existing| existing.account_id == record.account_id)?;
+        let existing = &mut data.accounts[idx];
+        existing.stored_token = record.stored_token;
+        if !record.email.is_empty() {
+            existing.email = record.email;
+        }
+        if !record.display_name.is_empty() {
+            existing.display_name = record.display_name;
+        }
+        if !record.mode.is_empty() {
+            existing.mode = record.mode;
+        }
+        existing.quota = Self::merge_quota(record.quota, existing.quota.as_ref());
+        if update_last_switched && !record.last_switched_at.is_empty() {
+            existing.last_switched_at = record.last_switched_at;
+        }
+        existing.updated_at = utc_now_iso();
+        Some(existing.clone())
+    }
+
     pub fn upsert_account(&self, record: AccountRecord) -> Result<AccountRecord, String> {
         let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut data = self.load_unlocked()?;
@@ -184,6 +245,7 @@ impl SessionVault {
     }
 
     /// Atomically merge and persist multiple refreshed accounts in a single DPAPI write.
+    #[allow(dead_code)]
     pub fn upsert_accounts_batch(
         &self,
         records: Vec<AccountRecord>,
@@ -199,6 +261,71 @@ impl SessionVault {
             .collect();
         self.save_unlocked(&mut data)?;
         Ok(saved)
+    }
+
+    /// Update one existing account by `account_id` without resurrecting deleted rows or overwriting
+    /// concurrent user renames/notes.
+    pub fn update_existing_account(
+        &self,
+        record: AccountRecord,
+        update_last_switched: bool,
+    ) -> Result<Option<AccountRecord>, String> {
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut data = self.load_unlocked()?;
+        let saved = Self::apply_existing_update(&mut data, record, update_last_switched);
+        if saved.is_some() {
+            self.save_unlocked(&mut data)?;
+        }
+        Ok(saved)
+    }
+
+    /// Atomically update multiple existing accounts by `account_id` in one DPAPI write, skipping
+    /// any account deleted while an async refresh was in flight and preserving live aliases/notes.
+    pub fn update_existing_accounts_batch(
+        &self,
+        records: Vec<AccountRecord>,
+    ) -> Result<Vec<AccountRecord>, String> {
+        if records.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut data = self.load_unlocked()?;
+        let mut saved = Vec::new();
+        for rec in records {
+            if let Some(updated) = Self::apply_existing_update(&mut data, rec, false) {
+                saved.push(updated);
+            }
+        }
+        if !saved.is_empty() {
+            self.save_unlocked(&mut data)?;
+        }
+        Ok(saved)
+    }
+
+    /// Sync a fresher rotated OAuth token back into an existing vault account without touching
+    /// its alias, notes, quota, or resurrecting deleted accounts.
+    pub fn sync_token_if_newer(
+        &self,
+        account_id: &str,
+        incoming_token: &OAuthToken,
+    ) -> Result<bool, String> {
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut data = self.load_unlocked()?;
+        let Some(acc) = data.accounts.iter_mut().find(|a| a.account_id == account_id) else {
+            return Ok(false);
+        };
+        let Some(existing_tok) = acc.stored_token.token.as_ref() else {
+            return Ok(false);
+        };
+        let prev_exp = parse_rfc3339(&incoming_token.expiry);
+        let acc_exp = parse_rfc3339(&existing_tok.expiry);
+        if prev_exp.is_some() && (acc_exp.is_none() || prev_exp > acc_exp) {
+            acc.stored_token.token = Some(incoming_token.clone());
+            acc.updated_at = utc_now_iso();
+            self.save_unlocked(&mut data)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn find_account_in(data: &VaultData, selector: &str) -> Option<AccountRecord> {
@@ -335,6 +462,7 @@ impl SessionVault {
     }
 
     pub fn list_backups(&self) -> Vec<BackupEntry> {
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let files = self.sorted_backup_files();
         files
             .into_iter()
@@ -360,6 +488,25 @@ impl SessionVault {
             .collect()
     }
 
+    fn resolve_contained_backup_path(&self, path: &Path) -> Result<PathBuf, String> {
+        let canon_dir = fs::canonicalize(&self.backups_dir)
+            .map_err(|e| format!("Backups directory unavailable: {e}"))?;
+        let canon_path = fs::canonicalize(path)
+            .map_err(|e| format!("Backup file not found ({}): {e}", path.display()))?;
+        if !canon_path.starts_with(&canon_dir) || !canon_path.is_file() {
+            return Err("Refusing to load backup outside the vault backups directory".into());
+        }
+        let valid_name = canon_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|n| n.starts_with("backup-") && n.ends_with(".dpapi"))
+            .unwrap_or(false);
+        if !valid_name {
+            return Err("Backup filename does not match expected snapshot format".into());
+        }
+        Ok(canon_path)
+    }
+
     fn load_backup_envelope(&self, path: &Path) -> Result<BackupEnvelope, String> {
         let raw = fs::read(path).map_err(|e| format!("Failed to read backup {}: {e}", path.display()))?;
         if !raw.starts_with(VAULT_MAGIC) {
@@ -370,7 +517,9 @@ impl SessionVault {
     }
 
     pub fn load_backup(&self, path: &Path) -> Result<StoredToken, String> {
-        Ok(self.load_backup_envelope(path)?.stored_token)
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let safe_path = self.resolve_contained_backup_path(path)?;
+        Ok(self.load_backup_envelope(&safe_path)?.stored_token)
     }
 
     fn prune_old_backups_unlocked(&self) {

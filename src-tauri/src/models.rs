@@ -228,6 +228,7 @@ pub struct QuotaBucket {
 impl QuotaBucket {
     pub fn remaining_percent(&self) -> Option<f64> {
         self.remaining_fraction
+            .filter(|f| f.is_finite())
             .map(|f| (f * 100.0).clamp(0.0, 100.0))
     }
 }
@@ -311,50 +312,50 @@ impl PlanTier {
         let name = tier_name.trim().to_lowercase();
         let g1 = g1_tier.trim().to_lowercase();
         let hay = format!("{id} {name} {g1}");
-        if hay.trim().is_empty() {
+        let tokens: Vec<&str> = hay
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if tokens.is_empty() {
             return Self::Unknown;
         }
-        if hay.contains("ultra-lite")
-            || hay.contains("ultra_lite")
-            || hay.contains("ultra lite")
-            || hay.contains("ultra-light")
-            || hay.contains("ultra light")
-            || (hay.contains("ultra") && hay.contains("5x"))
-        {
+        let has = |word: &str| tokens.iter().any(|&t| t == word);
+        let name_tokens: Vec<&str> = name
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let name_has = |word: &str| name_tokens.iter().any(|&t| t == word);
+
+        if has("ultra") && (has("lite") || has("light") || has("5x")) {
             return Self::Ultra5x;
         }
-        if hay.contains("ultra") {
+        if has("ultra") {
             return Self::Ultra20x;
         }
-        if hay.contains("enterprise") || hay.contains("googler") {
+        if has("enterprise") || has("googler") {
             return Self::Enterprise;
         }
-        if hay.contains("trial") && (hay.contains("pro") || hay.contains("business")) {
+        if has("trial") && (has("pro") || has("business")) {
             return Self::ProTrial;
         }
-        if hay.contains("edu-pro")
-            || hay.contains("edu_pro")
-            || (hay.contains("edu") && hay.contains("pro"))
-            || hay.contains("g1-pro")
-            || hay.contains("pro-tier")
+        if (has("edu") && has("pro"))
+            || has("pro")
             || hay.contains("gcp-ge-plus")
             || hay.contains("workspace-business")
             || hay.contains("ge-business")
             || hay.contains("standard-tier")
             || hay.contains("gdp-premium")
-            || name.contains(" pro")
-            || name == "pro"
-            || name.contains("business")
+            || name_has("business")
         {
             return Self::Pro;
         }
-        if hay.contains("plus") {
+        if has("plus") {
             return Self::Plus;
         }
-        if hay.contains("edu") || hay.contains("student") {
+        if has("edu") || has("education") || has("student") {
             return Self::Edu;
         }
-        if hay.contains("free") || hay.contains("legacy") || hay.contains("unlicensed") {
+        if has("free") || has("legacy") || has("unlicensed") {
             return Self::Free;
         }
         Self::Unknown
@@ -643,5 +644,23 @@ mod tests {
         assert!(plus_full.effective_rank_score() > free_full.effective_rank_score());
         // A non-depleted Free account beats a depleted (0%) Ultra account right now
         assert!(free_full.effective_rank_score() > ultra20_empty.effective_rank_score());
+
+        // Word-boundary check: reject substring false positives
+        assert_eq!(PlanTier::classify("scheduled-tier", "Reduced", ""), PlanTier::Unknown);
+        assert_eq!(PlanTier::classify("custom", "My Project", ""), PlanTier::Unknown);
+        assert_eq!(PlanTier::classify("profile-v1", "User Profile", ""), PlanTier::Unknown);
+        assert_eq!(PlanTier::classify("freedom-tier", "", ""), PlanTier::Unknown);
+
+        // Non-finite remaining_fraction must return None instead of NaN
+        let nan_bucket = QuotaBucket {
+            remaining_fraction: Some(f64::NAN),
+            ..Default::default()
+        };
+        assert_eq!(nan_bucket.remaining_percent(), None);
+        let inf_bucket = QuotaBucket {
+            remaining_fraction: Some(f64::INFINITY),
+            ..Default::default()
+        };
+        assert_eq!(inf_bucket.remaining_percent(), None);
     }
 }

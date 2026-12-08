@@ -15,7 +15,16 @@ if (Test-Path $EnvFile) {
         $idx = $line.IndexOf("=")
         if ($idx -le 0) { continue }
         $key = $line.Substring(0, $idx).Trim()
-        $val = $line.Substring($idx + 1).Trim().Trim('"').Trim("'")
+        if ($key.StartsWith("export ")) {
+            $key = $key.Substring(7).Trim()
+        }
+        $val = $line.Substring($idx + 1).Trim()
+        if ($val.Length -ge 2 -and (
+            ($val.StartsWith('"') -and $val.EndsWith('"')) -or
+            ($val.StartsWith("'") -and $val.EndsWith("'"))
+        )) {
+            $val = $val.Substring(1, $val.Length - 2)
+        }
         if ($key) {
             [Environment]::SetEnvironmentVariable($key, $val, "Process")
         }
