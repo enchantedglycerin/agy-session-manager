@@ -29,8 +29,8 @@ To enable **Add account** (OAuth 2.0 + PKCE sign-in) and automatic refresh-token
 ## Building from Source
 
 ```powershell
-git clone https://github.com/enchantedglycerin/antigravity-session-manager.git
-cd antigravity-session-manager
+git clone https://github.com/enchantedglycerin/agy-session-manager.git
+cd agy-session-manager
 .\build_release.ps1
 ```
 
