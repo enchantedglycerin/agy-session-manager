@@ -15,7 +15,7 @@ pub const OAUTH_CALLBACK_PATH: &str = "/auth/callback";
 pub const GOOGLE_USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
 
 const DEFAULT_CLOUDCODE_USER_AGENT: &str =
-    "antigravity/2.36.0/hub (os_type=WINDOWS; arch=amd64; aidev_client; auth_method=oauth2; datacollection_opt_in=false)";
+    "antigravity/2.36.0/hub (os_type=WINDOWS; arch=amd64; aidev_client; cl=1031268331; auth_method=oauth2; datacollection_opt_in=false)";
 
 #[derive(Clone, Debug)]
 pub struct OAuthClientConfig {
@@ -254,6 +254,10 @@ mod tests {
         {
             let err = oauth_client_for_mode("personal").unwrap_err();
             assert!(err.contains("AGY_OAUTH_PERSONAL_CLIENT_ID"));
+        } else {
+            let cfg = oauth_client_for_mode("personal").unwrap();
+            assert!(!cfg.client_id.is_empty());
+            assert!(!cfg.client_secret.is_empty());
         }
     }
 }
